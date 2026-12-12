@@ -29,6 +29,17 @@ bool SystemCheckAutoPowerOff(void);
 #include <stdlib.h>
 #include <string.h>
 
+extern "C" {
+    uint32_t getHeapAllocateSize(void);
+    size_t getTotalHeapCapacity(void);
+}
+
+#ifdef __arm__
+#define CALC_DRAW_FAST __attribute__((target("arm"), optimize("O2")))
+#else
+#define CALC_DRAW_FAST
+#endif
+
 namespace {
 
 /* ============================================================================
@@ -52,6 +63,7 @@ static const uint8_t CALC_DIRTY_TOP       = 0x01U;
 static const uint8_t CALC_DIRTY_HIST      = 0x02U;
 static const uint8_t CALC_DIRTY_ED        = 0x04U;
 static const uint8_t CALC_DIRTY_SOFT      = 0x08U;
+static const uint8_t CALC_DIRTY_TRACE     = 0x10U;
 static const uint8_t CALC_DIRTY_FULL      = 0x0FU;
 
 /* Calc Mode vertical layout */
@@ -94,19 +106,70 @@ static const uint32_t TOAST_DURATION_MS   = 1100U;
 enum CalcMode {
     MODE_CALC  = 0,
     MODE_PLOT  = 1,
-    MODE_TABLE = 2
+    MODE_TABLE = 2,
+    MODE_SYMB  = 3
 };
 
 enum CalcPopup {
-    POPUP_NONE      = 0,
-    POPUP_CAS       = 1,
-    POPUP_FUNC      = 2,
-    POPUP_MENU      = 3,
-    POPUP_CATALOG   = 4,
-    POPUP_VARS      = 5,
-    POPUP_PRETTY    = 6,
-    POPUP_PLOT_CALC = 7
+    POPUP_NONE       = 0,
+    POPUP_CAS        = 1,
+    POPUP_FUNC       = 2,
+    POPUP_MENU       = 3,
+    POPUP_CATALOG    = 4,
+    POPUP_VARS       = 5,
+    POPUP_PRETTY     = 6,
+    POPUP_PLOT_CALC  = 7,
+    POPUP_MATRIX     = 8,
+    POPUP_LIST       = 9,
+    POPUP_CHARS      = 10,
+    POPUP_PLOT_SETUP = 11,
+    POPUP_NUM_SETUP  = 12,
+    POPUP_MODES      = 13,
+    POPUP_HELP       = 14,
+    POPUP_JUMP_X     = 15,
+    POPUP_CONFIRM
 };
+
+/* Distinct 16-level solid grayscale shades for f1..f4 (pure black -> light-mid gray) */
+static const uint8_t kPlotCurveCol[CALC_PLOT_SLOTS] = { 0, 68, 119, 153 };
+
+struct CalcCharItem {
+    const char *label;
+    const char *token;
+};
+
+static const int CHARS_COUNT = 24;
+static const CalcCharItem kCharsItems[CHARS_COUNT] = {
+    { "_",   "_" },      { ":=",  ":=" },     { "->",  "->" },     { "!=",  "!=" },     { "<=",  "<=" },     { ">=",  ">=" },
+    { "<",   "<" },      { ">",   ">" },      { "==",  "==" },     { "|",   "|" },      { "'",   "'" },      { "oo",  "oo" },
+    { "|_",  "|_" },     { "+-",  "+-" },     { "th",  "theta" },  { "al",  "alpha" },  { "be",  "beta" },   { "ga",  "gamma" },
+    { "de",  "delta" },  { "De",  "Delta" },  { "la",  "lambda" }, { "mu",  "mu" },     { "si",  "sigma" },  { "om",  "omega" }
+};
+
+static const int MAT_OP_COUNT = 6;
+static const char *const kMatOpNames[MAT_OP_COUNT] = {
+    "Raw", "rref", "det", "inv", "tran", "eig"
+};
+static const char *const kMatOpPrefix[MAT_OP_COUNT] = {
+    "", "rref(", "det(", "inv(", "tran(", "eigenvals("
+};
+
+static const int LIST_OP_COUNT = 7;
+static const char *const kListOpNames[LIST_OP_COUNT] = {
+    "Raw", "mean", "std", "med", "sum", "sort", "var"
+};
+static const char *const kListOpPrefix[LIST_OP_COUNT] = {
+    "", "mean(", "stddev(", "median(", "sum(", "sort(", "variance("
+};
+
+struct GridEditor {
+    CalcGrid data;
+    int r, c, op, scroll;
+    bool editing, dirty, pending, confirm;
+    uint32_t after_save;
+};
+
+static bool gridPopup(CalcPopup p) { return p == POPUP_MATRIX || p == POPUP_LIST; }
 
 static inline bool isCn(void) {
     return config_get_language() == UI_LANG_CN;
@@ -154,40 +217,46 @@ static const int MENU_ITEM_COUNT = 9;
 static const char *const kMenuItemsEn[MENU_ITEM_COUNT] = {
     "CAS Catalog",
     "Variables (VARS)",
+    "Matrix Editor (SH+4)",
+    "List Editor (SH+7)",
+    "Plot f1..f4 (SYMB)",
     "2D Math View",
-    "2D Display: ON",
-    "Plot f1/f2...",
-    "Insert ans",
+    "Modes (SH+HOME)",
     "Clear History",
-    "Restart CAS",
-    "Exit to Apps"
+    "Restart CAS"
 };
 static const char *const kMenuItemsCn[MENU_ITEM_COUNT] = {
     "CAS \xC4\xBF\xC2\xBC",
     "\xB1\xE4\xC1\xBF (VARS)",
+    "\xBE\xD8\xD5\xF3\xB1\xE0\xBC\xAD (SH+4)",
+    "List \xB1\xE0\xBC\xAD (SH+7)",
+    "\xBB\xE6\xCD\xBC f1..f4 (SYMB)",
     "2D \xB9\xAB\xCA\xBD",
-    "2D \xB9\xAB\xCA\xBD: \xBF\xAA",
-    "\xBB\xE6\xCD\xBC f1/f2...",
-    "\xB2\xE5\xC8\xEB" "ans",
+    "\xC4\xA3\xCA\xBD\xC9\xE8\xD6\xC3",
     "\xC7\xE5\xB3\xFD\xC0\xFA\xCA\xB7",
-    "\xD6\xD8\xC6\xF4" "CAS",
-    "\xB7\xB5\xBB\xD8\xD7\xC0\xC3\xE6"
+    "\xD6\xD8\xC6\xF4" "CAS"
 };
 
-static const int PLOT_CALC_COUNT = 5;
+static const int PLOT_CALC_COUNT = 8;
 static const char *const kPlotCalcEn[PLOT_CALC_COUNT] = {
-    "Root (f1 = 0)",
-    "Minimum (f1)",
-    "Maximum (f1)",
-    "Intersect (f1 = f2)",
+    "Root (f = 0)",
+    "Minimum",
+    "Maximum",
+    "Intersect",
+    "Slope dy/dx",
+    "Jump to x=...",
+    "Window Setup",
     "Value Table (NUM)"
 };
 static const char *const kPlotCalcCn[PLOT_CALC_COUNT] = {
-    "\xC7\xF3\xB8\xF9 (f1 = 0)",
-    "\xD7\xEE\xD0\xA1\xD6\xB5 (f1)",
-    "\xD7\xEE\xB4\xF3\xD6\xB5 (f1)",
-    "\xBD\xBB\xB5\xE3 (f1 = f2)",
-    "\xBA\xAF\xCA\xFD\xB1\xED\xB8\xF1 (NUM)"
+    "\xC7\xF3\xB8\xF9 (f = 0)",
+    "\xD7\xEE\xD0\xA1\xD6\xB5",
+    "\xD7\xEE\xB4\xF3\xD6\xB5",
+    "\xBD\xBB\xB5\xE3",
+    "dy/dx",
+    "x = ...",
+    "\xBB\xE6\xCD\xBC\xC9\xE8\xD6\xC3",
+    "\xBA\xAF\xCA\xFD\xB1\xED (NUM)"
 };
 
 static const int TABLE_STEP_COUNT = 6;
@@ -255,8 +324,13 @@ struct CalcState {
 
     /* Async job state */
     bool eval_pending;
+    bool eval_from_editor = false;
     char pending_expr[CALC_EXPR_MAX];
-    CalcEvalResult tmp_eval;
+    // Both are transient UI-only scratch. The worker owns its own result.
+    union {
+        CalcEvalResult tmp_eval;
+        float plot_sort_scratch[CALC_PLOT_MAX_SAMPLES];
+    };
 
     bool reset_pending;
     bool vars_pending;
@@ -272,7 +346,9 @@ struct CalcState {
     int cat_scroll;
 
     /* VARS popup state */
-    CalcVarList vars_list;
+    // Mutually exclusive popups. Engine mailbox prevents concurrent VARS/grid replies.
+    union { CalcVarList vars_list; GridEditor grid; };
+    uint8_t last_slot[2] = {};
     int vars_scroll;
 
     /* 2D Pretty-Print popup state */
@@ -280,11 +356,13 @@ struct CalcState {
     int pretty_view_mode; /* 0 = Both (expr+res), 1 = Result, 2 = Input */
     int pretty_pan_x;
     int pretty_pan_y;
+    int pretty_last_res_h;
     CalcPrettyBounds pretty_bounds;
 
-    /* 2D Multi-Function Plotter state (slot 0 = f1, slot 1 = f2) */
+    /* 2D Multi-Function Plotter state (slots 0..3 = f1..f4) */
     char plot_expr[CALC_PLOT_SLOTS][CALC_EXPR_MAX];
-    bool plot_active[CALC_PLOT_SLOTS];
+    bool plot_enabled[CALC_PLOT_SLOTS];
+    double pending_x_min, pending_x_max, pending_y_min, pending_y_max;
     bool plot_deg_compiled[CALC_PLOT_SLOTS];
     uint32_t plot_revision[CALC_PLOT_SLOTS];
     bool plot_pending;
@@ -295,11 +373,14 @@ struct CalcState {
     uint8_t plot_compile_queue;
     bool plot_autofit_queued;
     bool plot_trace_mode;
-    int plot_trace_fn;     /* 0 = f1, 1 = f2 */
+    int plot_trace_fn;     /* 0..3 = f1..f4 */
     int plot_trace_branch; /* branch selector on multi-valued implicit plots */
+    bool follow_root = false;
+    int plot_root_slot1;
+    int plot_root_slot2;
     bool plot_editing_fx;
-    int plot_edit_slot; /* 0 = f1, 1 = f2 */
-    char plot_other_draft[CALC_EXPR_MAX];
+    int plot_edit_slot; /* 0..3 = f1..f4 */
+    int symb_sel;       /* 0..3 in MODE_SYMB */
     bool plot_y_fitted;
     bool plot_autocenter_pending;
     double plot_x_min;
@@ -307,11 +388,22 @@ struct CalcState {
     double plot_y_min;
     double plot_y_max;
     int trace_px;
+    double trace_exact_x = NAN;
+    int16_t marker_x, marker_y;
+    uint8_t marker_bg[11][11];
     CalcPlotData plot_data[CALC_PLOT_SLOTS];
 
     /* NUM Value Table state */
     double table_x0;
     int table_step_idx;
+    double table_custom_step; /* > 0 overrides kTableSteps[] */
+    int table_col_offset;
+
+    /* Clipboard, setup form & on-demand Matrix/List editors */
+    char clipboard[CALC_EXPR_MAX];
+    int form_sel;
+    char form_buf[4][26];
+    int help_page;
 
     /* UI timers, indicators & feedback */
     bool cursor_visible;
@@ -361,6 +453,7 @@ struct CalcState {
           pretty_view_mode(0),
           pretty_pan_x(0),
           pretty_pan_y(0),
+          pretty_last_res_h(44),
           plot_revision{},
           plot_pending(false),
           plot_pending_slot(0),
@@ -371,8 +464,12 @@ struct CalcState {
           plot_autofit_queued(false),
           plot_trace_mode(true),
           plot_trace_fn(0),
+          plot_trace_branch(0),
+          plot_root_slot1(0),
+          plot_root_slot2(1),
           plot_editing_fx(false),
           plot_edit_slot(0),
+          symb_sel(0),
           plot_y_fitted(false),
           plot_autocenter_pending(false),
           plot_x_min(PLOT_DEFAULT_XMIN),
@@ -380,8 +477,13 @@ struct CalcState {
           plot_y_min(PLOT_DEFAULT_YMIN),
           plot_y_max(PLOT_DEFAULT_YMAX),
           trace_px(PLOT_W / 2),
+          marker_x(-1), marker_y(-1),
           table_x0(0.0),
           table_step_idx(2),
+          table_custom_step(0.0),
+          table_col_offset(0),
+          form_sel(0),
+          help_page(0),
           cursor_visible(true),
           last_blink_ms(0U),
           last_sec(0U),
@@ -403,15 +505,19 @@ struct CalcState {
         memset(&vars_list, 0, sizeof(vars_list));
         memset(&pretty_bounds, 0, sizeof(pretty_bounds));
         memset(plot_expr, 0, sizeof(plot_expr));
-        memset(plot_data, 0, sizeof(plot_data));
+        memset(clipboard, 0, sizeof(clipboard));
+        memset(form_buf, 0, sizeof(form_buf));
         memset(toast_msg, 0, sizeof(toast_msg));
         memset(scratch, 0, sizeof(scratch));
+        for (int s = 0; s < CALC_PLOT_SLOTS; s++) {
+            plot_enabled[s] = false;
+            plot_deg_compiled[s] = false;
+        }
         strncpy(plot_expr[0], "sin(x)", sizeof(plot_expr[0]) - 1U);
-        plot_active[0] = true;
-        plot_active[1] = false;
-        plot_deg_compiled[0] = false;
-        plot_deg_compiled[1] = false;
+        plot_enabled[0] = true;
     }
+
+
 };
 
 /* ============================================================================
@@ -478,7 +584,7 @@ static void formatCompactNum(double v, char *out, size_t out_sz) {
         return;
     }
     double av = fabs(v);
-    if (av < 1e-12) {
+    if (av == 0.0) {
         copyStrSafe(out, out_sz, "0");
         return;
     }
@@ -542,10 +648,6 @@ static bool editorInsert(CalcEditor *ed, const char *text, int cursor_back, int 
 
 static bool insertEditorResult(CalcState *st, const char *text) {
     if (editorInsert(&st->editor, text, 0, CALC_ED_VIS_CHARS)) return true;
-    if (st->popup == POPUP_PRETTY) {
-        st->popup = POPUP_NONE;
-        st->dirty_mask = CALC_DIRTY_FULL;
-    }
     setToast(st, "Result too long for editor");
     return false;
 }
@@ -669,10 +771,13 @@ static void parseHistoryLine(CalcState *st, char *line) {
     char norm_expr[CALC_HIST_EXPR_MAX];
     char norm_res[CALC_HIST_RES_MAX];
     char norm_alt[CALC_CONVERSION_MAX];
-    calcNormalizeMathUtf8(expr, norm_expr, sizeof(norm_expr));
-    calcNormalizeMathUtf8(res, norm_res, sizeof(norm_res));
-    if (norm_expr[0] == '\0') return;
-    calcNormalizeMathUtf8(alternate, norm_alt, sizeof(norm_alt));
+    bool truncated = false;
+    calcNormalizeMathUtf8(expr, norm_expr, sizeof(norm_expr), &truncated);
+    if (truncated || !norm_expr[0]) return;
+    calcNormalizeMathUtf8(res, norm_res, sizeof(norm_res), &truncated);
+    if (truncated) is_error = true;
+    calcNormalizeMathUtf8(alternate, norm_alt, sizeof(norm_alt), &truncated);
+    if (truncated) norm_alt[0] = '\0';
 
     histAppend(st, norm_expr, norm_res, norm_alt, is_error, is_approx);
 }
@@ -788,6 +893,39 @@ static void saveHistory(CalcState *st) {
  * Plot Math & Resampling Helpers
  * ============================================================================ */
 
+static bool plotSlotEnabled(const CalcState *st, int slot) {
+    return st != NULL && slot >= 0 && slot < CALC_PLOT_SLOTS &&
+           st->plot_enabled[slot] &&
+           st->plot_expr[slot][0] != '\0';
+}
+
+static int firstActivePlotSlot(const CalcState *st) {
+    if (st == NULL) return -1;
+    for (int s = 0; s < CALC_PLOT_SLOTS; s++) {
+        if (plotSlotEnabled(st, s)) return s;
+    }
+    return -1;
+}
+
+static int nextActivePlotSlot(const CalcState *st, int cur, int dir) {
+    if (st == NULL) return -1;
+    if (cur < 0 || cur >= CALC_PLOT_SLOTS) return firstActivePlotSlot(st);
+    for (int step = 1; step <= CALC_PLOT_SLOTS; step++) {
+        int s = (cur + dir * step + CALC_PLOT_SLOTS * 4) % CALC_PLOT_SLOTS;
+        if (plotSlotEnabled(st, s)) return s;
+    }
+    return -1;
+}
+
+static int activePlotCount(const CalcState *st) {
+    int n = 0;
+    if (st == NULL) return 0;
+    for (int s = 0; s < CALC_PLOT_SLOTS; s++) {
+        if (plotSlotEnabled(st, s)) n++;
+    }
+    return n;
+}
+
 static void applyAutoYRange(CalcState *st, float ymin_f, float ymax_f) {
     double ymin = (double)ymin_f;
     double ymax = (double)ymax_f;
@@ -808,6 +946,41 @@ static void applyAutoYRange(CalcState *st, float ymin_f, float ymax_f) {
     }
 }
 
+static bool plotSamplesMatchView(const CalcState *st, int slot);
+
+static bool applyMergedAutoYRange(CalcState *st) {
+    if (st == NULL) return false;
+    float ymin = 1e30f;
+    float ymax = -1e30f;
+    bool found = false;
+    for (int s = 0; s < CALC_PLOT_SLOTS; s++) {
+        if (!plotSamplesMatchView(st, s) || st->plot_data[s].is_implicit) {
+            continue;
+        }
+        float a = st->plot_data[s].y_min_auto;
+        float b = st->plot_data[s].y_max_auto;
+        if (!isfinite(a) || !isfinite(b) || a > b) continue;
+        if (!found || a < ymin) ymin = a;
+        if (!found || b > ymax) ymax = b;
+        found = true;
+    }
+    if (!found) return false;
+    applyAutoYRange(st, ymin, ymax);
+    return true;
+}
+
+static bool usableAxis(double lo, double hi) {
+    const double span = hi - lo;
+    // Reject overflowing scales and windows whose adjacent samples collapse.
+    return span > 0 && isfinite(span) && isfinite(PLOT_W / span) &&
+           lo + span / PLOT_W > lo && hi - span / PLOT_W < hi;
+}
+
+static bool usableTable(double x, double step) {
+    return step > 0 && isfinite(x + 6 * step) && x + step > x &&
+           x + 6 * step > x + 5 * step;
+}
+
 static void applySquareYRange(CalcState *st, double center_y) {
     if (st == NULL) return;
     double x_span = st->plot_x_max - st->plot_x_min;
@@ -817,28 +990,33 @@ static void applySquareYRange(CalcState *st, double center_y) {
         x_span = PLOT_DEFAULT_XMAX - PLOT_DEFAULT_XMIN;
     }
     double half_y = 0.5 * x_span * PLOT_PIXEL_ASPECT;
+    if (!usableAxis(center_y - half_y, center_y + half_y)) center_y = 0;
     st->plot_y_min = center_y - half_y;
     st->plot_y_max = center_y + half_y;
     st->plot_y_fitted = false;
 }
 
 static void ensureSquareCurveVisible(CalcState *st) {
-    if (st == NULL || !st->plot_data[0].valid) return;
-    const CalcPlotData &d = st->plot_data[0];
-    if (d.is_implicit || d.count <= 0) return;
+    if (st == NULL) return;
     double raw_min = 1e30, raw_max = -1e30;
     bool any_visible = false;
     bool any_finite = false;
-    for (int i = 0; i < d.count; i++) {
-        double y = (double)d.samples.y[i];
-        if (!isfinite(y)) continue;
-        any_finite = true;
-        if (y >= st->plot_y_min && y <= st->plot_y_max) {
-            any_visible = true;
-            break;
+    for (int s = 0; s < CALC_PLOT_SLOTS; s++) {
+        if (!plotSamplesMatchView(st, s)) continue;
+        const CalcPlotData &d = st->plot_data[s];
+        if (d.is_implicit || d.count <= 0) continue;
+        for (int i = 0; i < d.count; i++) {
+            double y = (double)d.samples.y[i];
+            if (!isfinite(y)) continue;
+            any_finite = true;
+            if (y >= st->plot_y_min && y <= st->plot_y_max) {
+                any_visible = true;
+                break;
+            }
+            if (y < raw_min) raw_min = y;
+            if (y > raw_max) raw_max = y;
         }
-        if (y < raw_min) raw_min = y;
-        if (y > raw_max) raw_max = y;
+        if (any_visible) return;
     }
     if (!any_finite || any_visible) return;
 
@@ -852,8 +1030,19 @@ static void ensureSquareCurveVisible(CalcState *st) {
 }
 
 static void queuePlotCompile(CalcState *st, int slot, bool autofit_y) {
+    if (slot < 0 || slot >= CALC_PLOT_SLOTS) return;
+    if (st->plot_pending && st->plot_pending_slot == slot &&
+        st->plot_pending_revision == st->plot_revision[slot] &&
+        st->plot_pending_deg == st->deg_mode &&
+        st->pending_x_min == st->plot_x_min && st->pending_x_max == st->plot_x_max &&
+        st->pending_y_min == st->plot_y_min && st->pending_y_max == st->plot_y_max) {
+        // SYMB -> PLOT -> NUM may request the very same in-flight result.
+        st->plot_compile_queue &= (uint8_t)~(1U << slot);
+        if (autofit_y) st->plot_autofit_pending = true;
+        return;
+    }
     st->plot_compile_queue |= (uint8_t)(1U << slot);
-    if (slot == 0) st->plot_autofit_queued = autofit_y;
+    if (autofit_y) st->plot_autofit_queued = true;
 }
 
 static bool plotSlotPending(const CalcState *st, int slot) {
@@ -865,12 +1054,12 @@ static void startQueuedPlotCompile(CalcState *st) {
     if (st->plot_compile_queue == 0U || st->plot_pending ||
         !st->engine.isReady() || st->engine.isBusy()) return;
 
-    /* Drain the two slots independently. A new viewport replaces a queued
-     * request for a slot while leaving the other slot's request intact. */
+    /* Drain the 4 slots independently. A new viewport replaces a queued
+     * request for a slot while leaving other slots' requests intact. */
     for (int slot = 0; slot < CALC_PLOT_SLOTS; ++slot) {
         uint8_t bit = (uint8_t)(1U << slot);
         if ((st->plot_compile_queue & bit) == 0U) continue;
-        if (!st->plot_active[slot]) {
+        if (!plotSlotEnabled(st, slot)) {
             st->plot_compile_queue &= (uint8_t)~bit;
             continue;
         }
@@ -884,14 +1073,19 @@ static void startQueuedPlotCompile(CalcState *st) {
                                          st->plot_y_min, st->plot_y_max,
                                          PLOT_W, slot, reuse)) return;
         st->plot_compile_queue &= (uint8_t)~bit;
-        // A new compilation replaces the engine slot before the UI accepts
-        // its result. A cancelled or superseded job must not revive old metadata.
         if (!reuse) st->plot_data[slot].used_fast_rpn = false;
         st->plot_pending = true;
         st->plot_pending_slot = slot;
+        st->pending_x_min = st->plot_x_min;
+        st->pending_x_max = st->plot_x_max;
+        st->pending_y_min = st->plot_y_min;
+        st->pending_y_max = st->plot_y_max;
         st->plot_pending_revision = st->plot_revision[slot];
         st->plot_pending_deg = st->deg_mode;
-        st->plot_autofit_pending = slot == 0 && st->plot_autofit_queued;
+        st->plot_autofit_pending = st->plot_autofit_queued;
+        if (st->plot_compile_queue == 0U) {
+            st->plot_autofit_queued = false;
+        }
         refreshIndicators(st, false);
         st->dirty_mask = CALC_DIRTY_FULL;
         return;
@@ -900,7 +1094,7 @@ static void startQueuedPlotCompile(CalcState *st) {
 
 static bool plotSamplesMatchView(const CalcState *st, int slot) {
     const CalcPlotData &data = st->plot_data[slot];
-    if (!st->plot_active[slot] || !data.valid ||
+    if (!plotSlotEnabled(st, slot) || !data.valid ||
         st->plot_deg_compiled[slot] != st->deg_mode || plotSlotPending(st, slot) ||
         data.x_min != st->plot_x_min || data.x_max != st->plot_x_max) {
         return false;
@@ -919,16 +1113,20 @@ static bool plotRpnReady(const CalcState *st, int slot) {
 }
 
 static void invalidatePlotSlot(CalcState *st, int slot) {
+    if (slot < 0 || slot >= CALC_PLOT_SLOTS) return;
     ++st->plot_revision[slot];
     st->plot_data[slot].valid = false;
     st->plot_data[slot].used_fast_rpn = false;
+    st->plot_data[slot].is_implicit = false;
     st->plot_data[slot].err_msg[0] = '\0';
+    st->plot_data[slot].releaseImplicitBits();
 }
 
 static bool anyPlotImplicit(const CalcState *st) {
     if (st == NULL) return false;
     for (int s = 0; s < CALC_PLOT_SLOTS; s++) {
-        if (st->plot_active[s] && (st->plot_data[s].is_implicit || st->engine.isImplicitPlot(s))) {
+        if (plotSlotEnabled(st, s) &&
+            (st->plot_data[s].is_implicit || st->engine.isImplicitPlot(s))) {
             return true;
         }
     }
@@ -938,7 +1136,8 @@ static bool anyPlotImplicit(const CalcState *st) {
 static void evalSlotFromRpnOrQueue(CalcState *st, int slot, bool autofit_y) {
     if (plotRpnReady(st, slot) && !st->engine.isImplicitPlot(slot)) {
         st->engine.evalPlotFast(st->plot_x_min, st->plot_x_max,
-                                PLOT_W, st->deg_mode, &st->plot_data[slot], slot);
+                                PLOT_W, st->deg_mode, &st->plot_data[slot], slot,
+                                st->plot_sort_scratch);
     } else {
         queuePlotCompile(st, slot, autofit_y);
     }
@@ -947,22 +1146,39 @@ static void evalSlotFromRpnOrQueue(CalcState *st, int slot, bool autofit_y) {
 static void resamplePlot(CalcState *st, bool autofit_y) {
     if (st == NULL) return;
     for (int s = 0; s < CALC_PLOT_SLOTS; s++) {
-        if (!st->plot_active[s] || plotSamplesMatchView(st, s)) continue;
+        if (!plotSlotEnabled(st, s) || plotSamplesMatchView(st, s)) continue;
         evalSlotFromRpnOrQueue(st, s, autofit_y);
     }
-    if (plotSamplesMatchView(st, 0)) {
+    bool any_explicit_ready = false;
+    bool any_explicit_pending = false;
+    for (int s = 0; s < CALC_PLOT_SLOTS; s++) {
+        if (!plotSlotEnabled(st, s)) continue;
+        if (plotSlotPending(st, s)) {
+            if (!st->plot_data[s].is_implicit && !st->engine.isImplicitPlot(s)) {
+                any_explicit_pending = true;
+            }
+        } else if (plotSamplesMatchView(st, s) && !st->plot_data[s].is_implicit) {
+            any_explicit_ready = true;
+        }
+    }
+    if (any_explicit_ready && !any_explicit_pending) {
         if (autofit_y) {
-            applyAutoYRange(st, st->plot_data[0].y_min_auto, st->plot_data[0].y_max_auto);
+            applyMergedAutoYRange(st);
             for (int s = 0; s < CALC_PLOT_SLOTS; s++) {
-                if (st->plot_active[s] && st->plot_data[s].is_implicit && !plotSamplesMatchView(st, s)) {
+                if (plotSlotEnabled(st, s) && st->plot_data[s].is_implicit &&
+                    !plotSamplesMatchView(st, s)) {
                     evalSlotFromRpnOrQueue(st, s, false);
                 }
             }
         } else if (st->plot_autocenter_pending && !st->plot_y_fitted) {
             ensureSquareCurveVisible(st);
             st->plot_autocenter_pending = false;
-            if (st->plot_active[1] && st->plot_data[1].is_implicit &&
-                !plotSamplesMatchView(st, 1)) queuePlotCompile(st, 1, false);
+            for (int s = 0; s < CALC_PLOT_SLOTS; s++) {
+                if (plotSlotEnabled(st, s) && st->plot_data[s].is_implicit &&
+                    !plotSamplesMatchView(st, s)) {
+                    queuePlotCompile(st, s, false);
+                }
+            }
         }
     }
     startQueuedPlotCompile(st);
@@ -976,8 +1192,12 @@ static double plotPixelToX(const CalcState *st, int px) {
            ((double)px / (double)(PLOT_W - 1)) * (st->plot_x_max - st->plot_x_min);
 }
 
+static double traceX(const CalcState *st) {
+    return isfinite(st->trace_exact_x) ? st->trace_exact_x : plotPixelToX(st, st->trace_px);
+}
+
 static bool plotEvalAtX(const CalcState *st, int slot, double x, double *y_out) {
-    if (slot < 0 || slot >= CALC_PLOT_SLOTS || !st->plot_active[slot] ||
+    if (!plotSlotEnabled(st, slot) ||
         st->reset_pending || plotSlotPending(st, slot) ||
         st->plot_deg_compiled[slot] != st->deg_mode) return false;
     if (plotRpnReady(st, slot)) {
@@ -1077,18 +1297,43 @@ static bool plotGetImplicitTraceY(const CalcState *st, int slot, int px,
     return true;
 }
 
+static void openPlotSetupPopup(CalcState *st);
+static void enterTableMode(CalcState *st);
+static void openJumpXPopup(CalcState *st);
+
+static int plotGetImplicitBranchCount(const CalcState *st, int slot, int px) {
+    if (st == NULL || slot < 0 || slot >= CALC_PLOT_SLOTS) return 0;
+    const CalcPlotData &data = st->plot_data[slot];
+    if (!plotSamplesMatchView(st, slot) || !data.is_implicit ||
+        data.implicit_bits == NULL || (unsigned)px >= CALC_PLOT_IMPL_W) {
+        return 0;
+    }
+    const uint8_t *bits = data.implicit_bits;
+    int run_cnt = 0;
+    int py = 0;
+    while (py < CALC_PLOT_IMPL_H && run_cnt < 12) {
+        while (py < CALC_PLOT_IMPL_H && !calcPlotImplTestBit(bits, px, py)) py++;
+        if (py >= CALC_PLOT_IMPL_H) break;
+        while (py < CALC_PLOT_IMPL_H && calcPlotImplTestBit(bits, px, py)) py++;
+        run_cnt++;
+    }
+    return run_cnt;
+}
+
 static bool plotGetTracePoint(const CalcState *st, double *x_out, double *y_out) {
-    double x = plotPixelToX(st, st->trace_px);
+    double x = traceX(st);
     if (x_out != NULL) *x_out = x;
 
-    int fn = (st->plot_trace_fn == 1 && st->plot_active[1]) ? 1 : 0;
+    int fn = plotSlotEnabled(st, st->plot_trace_fn) ? st->plot_trace_fn : firstActivePlotSlot(st);
     double y = NAN;
-    if (st->plot_data[fn].is_implicit) {
-        if (!plotGetImplicitTraceY(st, fn, st->trace_px, x, &y)) {
+    if (fn >= 0) {
+        if (st->plot_data[fn].is_implicit) {
+            if (!plotGetImplicitTraceY(st, fn, st->trace_px, x, &y)) {
+                y = NAN;
+            }
+        } else if (!plotEvalAtX(st, fn, x, &y)) {
             y = NAN;
         }
-    } else if (!plotEvalAtX(st, fn, x, &y)) {
-        y = NAN;
     }
     if (y_out != NULL) *y_out = y;
     return isfinite(y);
@@ -1097,9 +1342,11 @@ static bool plotGetTracePoint(const CalcState *st, double *x_out, double *y_out)
 static void plotJumpTraceToX(CalcState *st, double x) {
     double span = st->plot_x_max - st->plot_x_min;
     if (!(span > 0.0)) return;
+    if (!isfinite(x) || x < st->plot_x_min || x > st->plot_x_max) return;
     int px = (int)lround(((x - st->plot_x_min) / span) * (double)(PLOT_W - 1));
     if (px < 0) px = 0;
     if (px >= PLOT_W) px = PLOT_W - 1;
+    st->trace_exact_x = x;
     st->trace_px = px;
     st->plot_trace_mode = true;
 }
@@ -1112,29 +1359,44 @@ static void runPlotAnalysis(CalcState *st, int action) {
     double b0 = st->plot_x_max;
     if (!(b0 > a0)) return;
 
-    if (action == 4) { /* Value Table (NUM) */
-        st->popup = POPUP_NONE;
-        st->mode = MODE_TABLE;
-        st->dirty_mask = CALC_DIRTY_FULL;
+    if (action == 5) { /* Jump to x=... */
+        openJumpXPopup(st);
+        return;
+    }
+    if (action == 6) { /* Window Setup */
+        openPlotSetupPopup(st);
+        return;
+    }
+    if (action == 7) { /* Value Table (NUM) */
+        enterTableMode(st);
         return;
     }
 
+    int fk = plotSlotEnabled(st, st->plot_trace_fn) ? st->plot_trace_fn : firstActivePlotSlot(st);
+    if (fk < 0) {
+        setToast(st, "No active curve");
+        st->dirty_mask = CALC_DIRTY_FULL;
+        return;
+    }
+    st->plot_trace_fn = fk;
+
     if (action == 0 || action == 3) {
-        const bool intersection = action == 3;
+        const bool intersection = (action == 3);
+        int fj = intersection ? nextActivePlotSlot(st, fk, 1) : fk;
         if (st->plot_pending || st->plot_compile_queue != 0U || st->engine.isBusy()) {
             setToast(st, "Wait for calculation");
-        } else if (!st->plot_active[0] || !st->plot_data[0].valid) {
-            setToast(st, "Set f1 first");
-        } else if (intersection && (!st->plot_active[1] || !st->plot_data[1].valid)) {
-            setToast(st, "Set f2 via [F5] first");
-        } else if (intersection && (st->plot_data[0].is_implicit || st->plot_data[1].is_implicit)) {
-            setToast(st, "Use explicit y=f(x)");
-        } else if (st->plot_deg_compiled[0] != st->deg_mode ||
-                   (intersection && st->plot_deg_compiled[1] != st->deg_mode)) {
-            setToast(st, "Wait for plot");
+        } else if (!plotSamplesMatchView(st, fk)) {
+            setToast(st, "Active curve invalid");
+        } else if (intersection && (fj < 0 || fj == fk || !plotSamplesMatchView(st, fj))) {
+            setToast(st, "Enable 2+ curves in SYMB");
+        } else if (intersection && st->plot_data[fk].is_implicit && st->plot_data[fj].is_implicit) {
+            setToast(st, "Need 1 explicit y=f(x)");
         } else {
-            const double near_x = plotPixelToX(st, st->trace_px);
-            if (st->engine.beginPlotRoot(intersection, st->deg_mode, a0, b0, near_x)) {
+            const double near_x = traceX(st);
+            st->plot_root_slot1 = fk;
+            st->plot_root_slot2 = fj;
+            if (st->engine.beginPlotRootForSlots(intersection, fk, fj, st->deg_mode, a0, b0, near_x)) {
+                st->follow_root = true;
                 setToast(st, intersection ? "Finding intersect..." : "Finding root...");
             } else {
                 setToast(st, "CAS unavailable");
@@ -1144,8 +1406,27 @@ static void runPlotAnalysis(CalcState *st, int action) {
         return;
     }
 
-    if (st->plot_data[0].is_implicit || st->engine.isImplicitPlot(0)) {
+    if (st->plot_data[fk].is_implicit || st->engine.isImplicitPlot(fk)) {
         setToast(st, "Use explicit y=f(x)");
+        st->dirty_mask = CALC_DIRTY_FULL;
+        return;
+    }
+
+    if (action == 4) { /* Slope dy/dx at traced x */
+        double tx = traceX(st);
+        double h = (b0 - a0) * 1e-4;
+        if (!(h > 1e-9)) h = 1e-5;
+        double yp = 0.0, ym = 0.0;
+        if (plotEvalAtX(st, fk, tx + h, &yp) && plotEvalAtX(st, fk, tx - h, &ym)) {
+            double slope = (yp - ym) / (2.0 * h);
+            char sx[16], sd[16];
+            formatCompactNum(tx, sx, sizeof(sx));
+            formatCompactNum(slope, sd, sizeof(sd));
+            snprintf(st->scratch, sizeof(st->scratch), "f%d'(%s) = %s", fk + 1, sx, sd);
+            setToast(st, st->scratch);
+        } else {
+            setToast(st, "Slope undefined here");
+        }
         st->dirty_mask = CALC_DIRTY_FULL;
         return;
     }
@@ -1153,14 +1434,14 @@ static void runPlotAnalysis(CalcState *st, int action) {
     const int N = 128;
     const double dx = (b0 - a0) / N;
 
-    /* Minimum (action==1) or Maximum (action==2) of f1 in visible window */
+    /* Minimum (action==1) or Maximum (action==2) of fk in visible window */
     bool find_min = (action == 1);
     bool found = false;
     double best_x = a0, best_y = 0.0;
     for (int i = 0; i <= N; i++) {
         double xv = a0 + dx * (double)i;
         double yv = 0.0;
-        if (!plotEvalAtX(st, 0, xv, &yv)) continue;
+        if (!plotEvalAtX(st, fk, xv, &yv)) continue;
         if (!found || (find_min ? (yv < best_y) : (yv > best_y))) {
             found = true;
             best_x = xv;
@@ -1176,7 +1457,7 @@ static void runPlotAnalysis(CalcState *st, int action) {
             double c = hi - invphi * (hi - lo);
             double d = lo + invphi * (hi - lo);
             double fc = 0.0, fd = 0.0;
-            if (!plotEvalAtX(st, 0, c, &fc) || !plotEvalAtX(st, 0, d, &fd)) break;
+            if (!plotEvalAtX(st, fk, c, &fc) || !plotEvalAtX(st, fk, d, &fd)) break;
             if (find_min ? (fc < fd) : (fc > fd)) {
                 hi = d;
             } else {
@@ -1185,12 +1466,12 @@ static void runPlotAnalysis(CalcState *st, int action) {
         }
         double candidate_x = 0.5 * (lo + hi);
         double candidate_y;
-        if (plotEvalAtX(st, 0, candidate_x, &candidate_y) &&
+        if (plotEvalAtX(st, fk, candidate_x, &candidate_y) &&
             (find_min ? candidate_y < best_y : candidate_y > best_y)) {
             best_x = candidate_x;
             best_y = candidate_y;
         }
-        st->plot_trace_fn = 0;
+        st->plot_trace_fn = fk;
         plotJumpTraceToX(st, best_x);
         char sx[16], sy[16];
         formatCompactNum(best_x, sx, sizeof(sx));
@@ -1231,10 +1512,13 @@ static bool plotMapY(double y, double y_min, double y_max, int *py_out) {
 }
 
 static inline int fastPlotRound(double v) {
+    // Cancellation in clipped high-dynamic-range segments can overshoot.
+    if (!(v > -32768.0)) return -32768;
+    if (v > 32768.0) return 32768;
     return (v >= 0.0) ? (int)(v + 0.5) : (int)(v - 0.5);
 }
 
-static __attribute__((noinline, target("arm"), optimize("O2"))) void
+static __attribute__((noinline)) CALC_DRAW_FAST void
 drawClippedMathSegment(UI_Display *disp,
                        double x0, double y0, double x1, double y1,
                        double x_min, double x_max, double y_min, double y_max,
@@ -1310,7 +1594,7 @@ drawClippedMathSegment(UI_Display *disp,
     }
 }
 
-static __attribute__((noinline, target("arm"), optimize("O2"))) void
+static __attribute__((noinline)) CALC_DRAW_FAST void
 drawPoleBranch(UI_Display *disp, const CalcEngine &engine, int slot, bool deg_mode,
                double x_in, double y_in, double x_other, double y_other,
                double x_min, double x_max, double y_min, double y_max,
@@ -1340,63 +1624,97 @@ drawPoleBranch(UI_Display *disp, const CalcEngine &engine, int slot, bool deg_mo
     }
 }
 
-static bool containsPlotVar(const char *s) {
-    if (s == NULL) return false;
-    return strchr(s, 'x') != NULL || strchr(s, 'X') != NULL ||
-           strchr(s, 'y') != NULL || strchr(s, 'Y') != NULL;
+static void closePopup(CalcState *st) {
+    if (st == NULL) return;
+    st->shift = 0;
+    st->popup = POPUP_NONE;
+    st->dirty_mask = CALC_DIRTY_FULL;
+}
+
+static CalcEditor *activeEditor(CalcState *st, int *vis_chars_out) {
+    if ((st->mode == MODE_SYMB || st->mode == MODE_PLOT) && st->plot_editing_fx) {
+        if (vis_chars_out != NULL) *vis_chars_out = 36;
+        return &st->plot_edit;
+    }
+    if (vis_chars_out != NULL) *vis_chars_out = CALC_ED_VIS_CHARS;
+    return &st->editor;
+}
+
+static void enterSymbMode(CalcState *st) {
+    if (st == NULL) return;
+    closePopup(st);
+    st->shift = 0;
+    st->alpha = 0;
+    st->hist_focus = -1;
+    st->mode = MODE_SYMB;
+    st->plot_editing_fx = false;
+    if (st->symb_sel < 0 || st->symb_sel >= CALC_PLOT_SLOTS) st->symb_sel = 0;
+    st->dirty_mask = CALC_DIRTY_FULL;
+}
+
+// Every entry path (including setup, history and SYMB) needs current samples.
+static bool requirePlotSlot(CalcState *st) {
+    if (!plotSlotEnabled(st, st->plot_trace_fn)) {
+        st->plot_trace_fn = firstActivePlotSlot(st);
+        st->plot_trace_branch = 0;
+    }
+    if (st->plot_trace_fn >= 0) return true;
+    enterSymbMode(st);
+    setToast(st, "Enter or enable a curve");
+    return false;
+}
+
+static void enterTableMode(CalcState *st) {
+    closePopup(st);
+    st->shift = st->alpha = 0;
+    st->hist_focus = -1;
+    if (!requirePlotSlot(st)) return;
+    st->mode = MODE_TABLE;
+    resamplePlot(st, false);
 }
 
 static void enterPlotMode(CalcState *st) {
     if (st == NULL) return;
-    st->popup = POPUP_NONE;
+    const char *candidate = st->hist_focus >= 0 && st->hist_focus < st->hist_count
+                                ? st->hist[st->hist_focus].expr : st->editor.buf;
+    closePopup(st);
+    st->shift = 0;
+    st->alpha = 0;
     st->hist_focus = -1;
     st->mode = MODE_PLOT;
     st->plot_editing_fx = false;
     st->plot_trace_mode = true;
     st->plot_trace_branch = 0;
 
-    bool expr_changed = false;
-    /* If user typed an expression or general equation in Calc editor, plot it immediately;
-     * otherwise auto-pick the most recent history expression/result containing 'x' or 'y'. */
-    const char *candidate = NULL;
-    if (st->editor.len > 0) {
-        const char *s = st->editor.buf;
-        while (*s == ' ') s++;
-        if (*s != '\0' && strstr(s, ":=") == NULL && strchr(s, '[') == NULL) {
-            candidate = s;
-        }
-    } else if (st->hist_count > 0) {
-        const CalcHistEntry &last = st->hist[st->hist_count - 1];
-        if (!last.is_error && last.result[0] != '\0' &&
-            strlen(last.result) < CALC_EXPR_MAX && containsPlotVar(last.result) &&
-            strstr(last.result, ":=") == NULL && strchr(last.result, '[') == NULL) {
-            candidate = last.result;
-        } else if (!last.is_error && last.expr[0] != '\0' &&
-                   containsPlotVar(last.expr) &&
-                   strstr(last.expr, ":=") == NULL && strchr(last.expr, '[') == NULL &&
-                   strchr(last.expr, ',') == NULL) {
-            candidate = last.expr;
-        }
-    }
-    if (candidate != NULL && strcmp(st->plot_expr[0], candidate) != 0) {
-        copyStrSafe(st->plot_expr[0], sizeof(st->plot_expr[0]), candidate);
-        st->plot_active[0] = true;
-        invalidatePlotSlot(st, 0);
-        queuePlotCompile(st, 0, false);
-        expr_changed = true;
-    }
+    // Import only an explicit choice. Disabled slots still belong to the user.
+    while (*candidate == ' ') ++candidate;
+    if (!*candidate || strstr(candidate, ":=") || strchr(candidate, '[')) candidate = NULL;
 
-    if (expr_changed || !st->plot_data[0].valid || st->plot_deg_compiled[0] != st->deg_mode) {
-        st->plot_x_min = PLOT_DEFAULT_XMIN;
-        st->plot_x_max = PLOT_DEFAULT_XMAX;
-        applySquareYRange(st, 0.0);
-        st->trace_px = PLOT_W / 2;
-        st->plot_autocenter_pending = true;
-        resamplePlot(st, false);
-    } else if (st->plot_active[1] && !plotSamplesMatchView(st, 1)) {
-        resamplePlot(st, false);
+    if (candidate != NULL) {
+        int target = -1;
+        for (int s = 0; s < CALC_PLOT_SLOTS; s++) {
+            if (st->plot_expr[s][0] != '\0' && strcmp(st->plot_expr[s], candidate) == 0) {
+                target = s;
+                break;
+            }
+        }
+        if (target < 0) {
+            for (int s = 0; s < CALC_PLOT_SLOTS; ++s) {
+                if (!st->plot_expr[s][0]) { target = s; break; }
+            }
+            if (target < 0) {
+                enterSymbMode(st);
+                setToast(st, "Slots full - clear one first");
+                return;
+            }
+            copyStrSafe(st->plot_expr[target], sizeof(st->plot_expr[target]), candidate);
+            invalidatePlotSlot(st, target);
+            st->plot_autocenter_pending = !st->plot_y_fitted;
+        }
+        st->plot_enabled[target] = true;
+        st->plot_trace_fn = target;
     }
-    st->dirty_mask = CALC_DIRTY_FULL;
+    if (requirePlotSlot(st)) resamplePlot(st, false);
 }
 
 static void zoomPlot(CalcState *st, double factor) {
@@ -1424,12 +1742,17 @@ static void zoomPlot(CalcState *st, double factor) {
     if (hy < 1e-6) hy = 1e-6;
     if (hy > 1e8) hy = 1e8;
 
+    if (!usableAxis(cx - hx, cx + hx) || !usableAxis(cy - hy, cy + hy)) {
+        setToast(st, "Zoom limit");
+        return;
+    }
     st->plot_x_min = cx - hx;
     st->plot_x_max = cx + hx;
     st->plot_y_min = cy - hy;
     st->plot_y_max = cy + hy;
     if (st->plot_trace_mode) {
         st->trace_px = PLOT_W / 2;
+        st->trace_exact_x = NAN;
     }
     st->plot_y_fitted = false;
     resamplePlot(st, false);
@@ -1439,29 +1762,32 @@ static void zoomPlot(CalcState *st, double factor) {
  * Async CAS Evaluation Helpers
  * ============================================================================ */
 
-static void startEval(CalcState *st, const char *expr, bool approx) {
-    if (st == NULL || expr == NULL) return;
+static bool startEval(CalcState *st, const char *expr, bool approx) {
+    if (st == NULL || expr == NULL) return false;
+    bool from_editor = expr == st->editor.buf;
     while (*expr == ' ') expr++;
-    if (*expr == '\0') return;
+    if (*expr == '\0') return false;
 
     if (!st->engine.isReady()) {
         setToast(st, L("CAS initializing...", "CAS \xB3\xF5\xCA\xBC\xBB\xAF..."));
-        return;
+        return false;
     }
     if (st->eval_pending || st->engine.isBusy()) {
         setToast(st, L("Busy - press [ON] to cancel", "\xBC\xC6\xCB\xE3\xD6\xD0 - [ON]\xC8\xA1\xCF\xFB"));
-        return;
+        return false;
     }
 
     if (st->engine.beginEval(expr, approx, st->deg_mode)) {
         copyStrSafe(st->pending_expr, sizeof(st->pending_expr), expr);
         st->eval_pending = true;
+        st->eval_from_editor = from_editor;
     } else {
         st->eval_pending = false;
         setToast(st, "CAS engine busy");
     }
     refreshIndicators(st, false);
     st->dirty_mask |= (CALC_DIRTY_TOP | CALC_DIRTY_HIST | CALC_DIRTY_ED);
+    return st->eval_pending;
 }
 
 static void handleToggleSD(CalcState *st) {
@@ -1513,14 +1839,16 @@ static void openCatalogPopup(CalcState *st) {
 static void openVarsPopup(CalcState *st) {
     if (st == NULL) return;
     st->shift = 0;
+    if (!st->engine.isReady() || st->engine.isBusy() || st->vars_pending ||
+        st->purge_pending || !st->engine.beginListVars()) {
+        setToast(st, "Wait for CAS");
+        return;
+    }
+    st->vars_pending = true;
+    st->vars_list.count = 0;
     st->popup = POPUP_VARS;
     st->popup_sel = 0;
     st->vars_scroll = 0;
-    if (st->engine.isReady() && !st->engine.isBusy()) {
-        if (st->engine.beginListVars()) {
-            st->vars_pending = true;
-        }
-    }
     st->dirty_mask = CALC_DIRTY_FULL;
 }
 
@@ -1532,6 +1860,7 @@ static void openPrettyPopup(CalcState *st, int hist_idx) {
     if (hist_idx < 0 || hist_idx >= st->hist_count) {
         hist_idx = st->hist_count - 1;
     }
+    closePopup(st);
     st->shift = 0;
     st->popup = POPUP_PRETTY;
     st->pretty_hist_idx = hist_idx;
@@ -1541,9 +1870,111 @@ static void openPrettyPopup(CalcState *st, int hist_idx) {
     st->dirty_mask = CALC_DIRTY_FULL;
 }
 
+static bool requestGrid(CalcState *st, CalcGridCommand cmd) {
+    GridEditor &ed = st->grid;
+    ed.data.cmd = cmd;
+    if (!st->engine.beginGrid(ed.data, st->deg_mode)) {
+        setToast(st, "Wait for CAS");
+        return false;
+    }
+    ed.pending = true;
+    st->dirty_mask = CALC_DIRTY_FULL;
+    return true;
+}
+
+static void openGrid(CalcState *st, bool matrix) {
+    closePopup(st);
+    st->grid = GridEditor{};
+    st->grid.data.matrix = matrix;
+    st->grid.data.slot = st->last_slot[matrix];
+    if (!requestGrid(st, GRID_INDEX)) return;
+    st->alpha = 0;
+    st->popup = matrix ? POPUP_MATRIX : POPUP_LIST;
+    st->toast_until_ms = 0;
+}
+
+static void openCharsPopup(CalcState *st) {
+    if (st == NULL) return;
+    closePopup(st);
+    st->shift = 0;
+    st->popup = POPUP_CHARS;
+    st->popup_sel = 0;
+    st->dirty_mask = CALC_DIRTY_FULL;
+}
+
+static void formatSetupValue(double v, char *out, size_t size) {
+    // Keep simple decimals readable and preserve the original double on OK.
+    snprintf(out, size, "%.12g", v);
+    if (strtod(out, NULL) != v) snprintf(out, size, "%.17g", v);
+}
+
+static void openPlotSetupPopup(CalcState *st) {
+    if (st == NULL) return;
+    closePopup(st);
+    st->shift = 0;
+    st->popup = POPUP_PLOT_SETUP;
+    st->form_sel = 0;
+    formatSetupValue(st->plot_x_min, st->form_buf[0], sizeof(st->form_buf[0]));
+    formatSetupValue(st->plot_x_max, st->form_buf[1], sizeof(st->form_buf[1]));
+    formatSetupValue(st->plot_y_min, st->form_buf[2], sizeof(st->form_buf[2]));
+    formatSetupValue(st->plot_y_max, st->form_buf[3], sizeof(st->form_buf[3]));
+    st->dirty_mask = CALC_DIRTY_FULL;
+}
+
+static void openNumSetupPopup(CalcState *st) {
+    if (st == NULL) return;
+    closePopup(st);
+    st->shift = 0;
+    st->popup = POPUP_NUM_SETUP;
+    st->form_sel = 0;
+    formatSetupValue(st->table_x0, st->form_buf[0], sizeof(st->form_buf[0]));
+    double step = (st->table_custom_step > 0.0)
+                      ? st->table_custom_step
+                      : kTableSteps[st->table_step_idx % TABLE_STEP_COUNT];
+    formatSetupValue(step, st->form_buf[1], sizeof(st->form_buf[1]));
+    st->dirty_mask = CALC_DIRTY_FULL;
+}
+
+static void openJumpXPopup(CalcState *st) {
+    if (st == NULL) return;
+    closePopup(st);
+    st->shift = 0;
+    st->popup = POPUP_JUMP_X;
+    st->form_sel = 0;
+    st->form_buf[0][0] = '\0';
+    st->dirty_mask = CALC_DIRTY_FULL;
+}
+
+static void openModesPopup(CalcState *st) {
+    if (st == NULL) return;
+    closePopup(st);
+    st->shift = 0;
+    st->popup = POPUP_MODES;
+    st->popup_sel = 0;
+    st->dirty_mask = CALC_DIRTY_FULL;
+}
+
+static void openHelpPopup(CalcState *st) {
+    if (st == NULL) return;
+    closePopup(st);
+    st->shift = 0;
+    st->popup = POPUP_HELP;
+    st->help_page = 0;
+    st->dirty_mask = CALC_DIRTY_FULL;
+}
+
 /* ============================================================================
  * Rendering: Top Bar, Softkey Bar, Calc View, Popups, Plot View, Table View
  * ============================================================================ */
+
+static void drawCurveSwatch(UI_Display *disp, int x, int y, int slot, bool enabled) {
+    if (slot < 0 || slot >= CALC_PLOT_SLOTS) return;
+    if (enabled) {
+        disp->draw_rect(x, y, 6, 6, UI_COL_INK, kPlotCurveCol[slot]);
+    } else {
+        disp->draw_rect(x, y, 6, 6, UI_COL_BORDER, UI_COL_WHITE);
+    }
+}
 
 static int drawTopPill(UI_Display *disp, int x, int max_x, const char *text,
                        uint8_t fill_col, uint8_t text_col) {
@@ -1555,7 +1986,7 @@ static int drawTopPill(UI_Display *disp, int x, int max_x, const char *text,
     return x + pw + 2;
 }
 
-static void drawTopBar(UI_Display *disp, CalcState *st) {
+static void drawTopBar(UI_Display *disp, CalcState *st, double *trace_y = NULL) {
     disp->setClip(0, UI_TOPBAR_Y, LCD_PIX_W - 1, UI_TOPBAR_Y + UI_TOPBAR_H - 1);
     disp->draw_box(0, UI_TOPBAR_Y, LCD_PIX_W - 1, UI_TOPBAR_Y + UI_TOPBAR_H - 1, -1, UI_COL_INK);
 
@@ -1611,12 +2042,49 @@ static void drawTopBar(UI_Display *disp, CalcState *st) {
             px = drawTopPill(disp, px, max_left, kBusyStr[st->busy_anim % 3U],
                              UI_COL_WHITE, UI_COL_INK);
         }
+    } else if (st->mode == MODE_SYMB) {
+        const char *title = L("Symb", "\xBA\xAF\xCA\xFD");
+        disp->draw_text_raw(5, 0, 12, UI_COL_WHITE, -1, title);
+        int rx = LCD_PIX_W - 4;
+        const char *ang = st->deg_mode ? "DEG" : "RAD";
+        int ang_w = disp->measure_text_px(ang, 8) + 4;
+        rx -= ang_w;
+        disp->draw_round_rect(rx, 2, ang_w, 10, -1, UI_COL_PILL_BG);
+        disp->draw_text_raw(rx + 2, 3, 8, UI_COL_INK, -1, ang);
+
+        if (st->shift != 0) {
+            int sw = disp->measure_text_px("SH", 8) + 4;
+            rx -= (sw + 2);
+            disp->draw_round_rect(rx, 2, sw, 10, -1, UI_COL_WHITE);
+            disp->draw_text_raw(rx + 2, 3, 8, UI_COL_BLACK, -1, "SH");
+        } else if (st->alpha != 0) {
+            const char *al = (st->alpha == 1) ? "A-Z" : "a-z";
+            int aw = disp->measure_text_px(al, 8) + 4;
+            rx -= (aw + 2);
+            disp->draw_round_rect(rx, 2, aw, 10, -1, UI_COL_WHITE);
+            disp->draw_text_raw(rx + 2, 3, 8, UI_COL_BLACK, -1, al);
+        }
+
+        int info_x = 5 + disp->measure_text_px(title, 12) + 4;
+        int info_w = rx - info_x - 3;
+        if (info_w > 12) {
+            if (st->plot_editing_fx) {
+                snprintf(st->scratch, sizeof(st->scratch), "Edit f%d(x) or eq", st->plot_edit_slot + 1);
+            } else {
+                snprintf(st->scratch, sizeof(st->scratch), "f1..f4 (%d active)", activePlotCount(st));
+            }
+            disp->draw_text_clipped(info_x, 3, info_w, 8, UI_COL_PILL_BG, -1, st->scratch);
+        }
     } else if (st->mode == MODE_TABLE) {
         const char *title = L("Table", "\xB1\xED\xB8\xF1");
         disp->draw_text_raw(5, 0, 12, UI_COL_WHITE, -1, title);
-        snprintf(st->scratch, sizeof(st->scratch), "dx=%s  %s",
-                 kTableStepLabels[st->table_step_idx % TABLE_STEP_COUNT],
-                 st->deg_mode ? "DEG" : "RAD");
+        char sdx[16];
+        if (st->table_custom_step > 0.0) {
+            formatCompactNum(st->table_custom_step, sdx, sizeof(sdx));
+        } else {
+            copyStrSafe(sdx, sizeof(sdx), kTableStepLabels[st->table_step_idx % TABLE_STEP_COUNT]);
+        }
+        snprintf(st->scratch, sizeof(st->scratch), "dx=%s  %s", sdx, st->deg_mode ? "DEG" : "RAD");
         int sw = disp->measure_text_px(st->scratch, 8);
         disp->draw_text_raw(LCD_PIX_W - 5 - sw, 3, 8, UI_COL_PILL_BG, -1, st->scratch);
     } else {
@@ -1636,34 +2104,29 @@ static void drawTopBar(UI_Display *disp, CalcState *st) {
             rx -= (sw + 2);
             disp->draw_round_rect(rx, 2, sw, 10, -1, UI_COL_WHITE);
             disp->draw_text_raw(rx + 2, 3, 8, UI_COL_BLACK, -1, "SH");
-        } else if (st->plot_editing_fx && st->alpha != 0) {
-            const char *al = (st->alpha == 1) ? "A-Z" : "a-z";
-            int aw = disp->measure_text_px(al, 8) + 4;
-            rx -= (aw + 2);
-            disp->draw_round_rect(rx, 2, aw, 10, -1, UI_COL_WHITE);
-            disp->draw_text_raw(rx + 2, 3, 8, UI_COL_BLACK, -1, al);
         }
 
         int info_x = 5 + disp->measure_text_px(title, 12) + 4;
         int info_w = rx - info_x - 3;
         if (info_w > 12) {
-            if (st->plot_editing_fx) {
-                snprintf(st->scratch, sizeof(st->scratch), "Edit f%d", st->plot_edit_slot + 1);
-                disp->draw_text_clipped(info_x, 3, info_w, 8, UI_COL_PILL_BG, -1, st->scratch);
-            } else if (st->plot_trace_mode) {
+            if (st->plot_trace_mode) {
                 double tx = 0.0, ty = NAN;
                 plotGetTracePoint(st, &tx, &ty);
+                if (trace_y) *trace_y = ty;
                 char sx[20], sy[20];
                 formatCompactNum(tx, sx, sizeof(sx));
                 formatCompactNum(ty, sy, sizeof(sy));
-                int fn = (st->plot_trace_fn == 1 && st->plot_active[1]) ? 2 : 1;
-                snprintf(st->scratch, sizeof(st->scratch), "f%d x=%s y=%s", fn, sx, sy);
+                int fn = plotSlotEnabled(st, st->plot_trace_fn) ? st->plot_trace_fn : firstActivePlotSlot(st);
+                if (fn < 0) fn = 0;
+                snprintf(st->scratch, sizeof(st->scratch), "f%d x=%s y=%s", fn + 1, sx, sy);
                 disp->draw_text_clipped(info_x, 3, info_w, 8, UI_COL_WHITE, -1, st->scratch);
             } else {
                 int nx = drawTopPill(disp, info_x, rx - 3, "PAN", UI_COL_WHITE, UI_COL_INK);
                 int rem_w = rx - nx - 3;
                 if (rem_w > 12) {
-                    snprintf(st->scratch, sizeof(st->scratch), "f1=%s", st->plot_expr[0]);
+                    int fn = firstActivePlotSlot(st);
+                    if (fn < 0) fn = 0;
+                    snprintf(st->scratch, sizeof(st->scratch), "f%d=%s", fn + 1, st->plot_expr[fn]);
                     disp->draw_text_clipped(nx, 3, rem_w, 8, UI_COL_PILL_BG, -1, st->scratch);
                 }
             }
@@ -1678,40 +2141,74 @@ static void drawSoftkeyBar(UI_Display *disp, const CalcState *st) {
     int active_idx = -1;
     bool dim_others = false;
 
-    if (st->mode == MODE_TABLE) {
-        labels[0] = "PgUp";
-        labels[1] = "PgDn";
-        labels[2] = "x=0";
-        labels[3] = "dx<>";
-        labels[4] = L("Plot", "\xBB\xE6\xCD\xBC");
-        labels[5] = L("Back", "\xB7\xB5\xBB\xD8");
-        active_idx = 4;
-    } else if (st->mode == MODE_PLOT) {
-        if (st->popup == POPUP_PLOT_CALC) {
-            labels[0] = "";
-            labels[1] = "";
-            labels[2] = "";
-            labels[3] = "";
-            labels[4] = "OK";
-            labels[5] = L("Close", "\xB9\xD8\xB1\xD5");
+    if (st->popup == POPUP_CONFIRM) {
+        labels[4] = "OK";
+        labels[5] = "Cancel";
+        active_idx = 5;
+    } else if (gridPopup(st->popup)) {
+        const GridEditor &ed = st->grid;
+        const bool mat = ed.data.matrix;
+        if (ed.confirm) {
+            labels[4] = ed.editing ? "Discard" : "Clear";
+            labels[5] = "Cancel";
             active_idx = 5;
-        } else if (st->plot_editing_fx) {
-            labels[0] = (st->plot_edit_slot == 0) ? "->f2" : "->f1";
-            labels[1] = "Clr";
-            labels[2] = "y";
-            labels[3] = "=";
-            labels[4] = L("Plot", "\xBB\xE6\xCD\xBC");
-            labels[5] = L("Back", "\xB7\xB5\xBB\xD8");
-            active_idx = 4;
-        } else {
-            labels[0] = st->plot_trace_mode ? L("Trace", "\xD7\xB7\xD7\xD9") : L("Pan", "\xC6\xBD\xD2\xC6");
-            labels[1] = "Z+";
-            labels[2] = "Z-";
-            labels[3] = st->plot_y_fitted ? "1:1" : L("Auto", "\xCA\xCA\xD3\xA6");
-            labels[4] = "f1/f2";
-            labels[5] = L("Back", "\xB7\xB5\xBB\xD8");
-            active_idx = 0;
+        } else if (!ed.pending) {
+            labels[0] = !ed.editing ? "Edit" : mat ? (st->shift ? "Row-" : "Row+") : "Add";
+            labels[1] = !ed.editing ? "Clear" : mat ? (st->shift ? "Col-" : "Col+") : "Del";
+            labels[2] = mat ? kMatOpNames[ed.op] : kListOpNames[ed.op];
+            labels[3] = L("Ins", "\xB2\xE5\xC8\xEB");
+            labels[4] = ed.editing && !st->shift ? "Save" : "Eval";
+            labels[5] = "Back";
+            active_idx = ed.editing ? 4 : 0;
         }
+    } else if (st->popup == POPUP_CHARS) {
+        labels[0] = "";
+        labels[1] = "";
+        labels[2] = "";
+        labels[3] = "";
+        labels[4] = L("Ins", "\xB2\xE5\xC8\xEB");
+        labels[5] = L("Close", "\xB9\xD8\xB1\xD5");
+        active_idx = 4;
+    } else if (st->popup == POPUP_PLOT_SETUP) {
+        labels[0] = "Std";
+        labels[1] = "Trig";
+        labels[2] = "1:1";
+        labels[3] = "Clr";
+        labels[4] = "OK";
+        labels[5] = L("Close", "\xB9\xD8\xB1\xD5");
+        active_idx = 4;
+    } else if (st->popup == POPUP_NUM_SETUP || st->popup == POPUP_JUMP_X) {
+        labels[0] = "Clr";
+        labels[1] = "";
+        labels[2] = "";
+        labels[3] = "";
+        labels[4] = "OK";
+        labels[5] = L("Close", "\xB9\xD8\xB1\xD5");
+        active_idx = 4;
+    } else if (st->popup == POPUP_MODES) {
+        labels[0] = "";
+        labels[1] = "";
+        labels[2] = "";
+        labels[3] = "";
+        labels[4] = "Tog";
+        labels[5] = L("Close", "\xB9\xD8\xB1\xD5");
+        active_idx = 5;
+    } else if (st->popup == POPUP_HELP) {
+        labels[0] = (st->help_page == 0) ? "Next>" : "<Prev";
+        labels[1] = "";
+        labels[2] = "";
+        labels[3] = "";
+        labels[4] = "";
+        labels[5] = L("Close", "\xB9\xD8\xB1\xD5");
+        active_idx = 5;
+    } else if (st->popup == POPUP_PLOT_CALC) {
+        labels[0] = "";
+        labels[1] = "";
+        labels[2] = "";
+        labels[3] = "";
+        labels[4] = "OK";
+        labels[5] = L("Close", "\xB9\xD8\xB1\xD5");
+        active_idx = 5;
     } else if (st->popup == POPUP_PRETTY) {
         static const char *const kViewLabels[3] = { "Both", "Res", "In" };
         labels[0] = L("Copy", "\xB8\xB4\xD6\xC6");
@@ -1742,10 +2239,44 @@ static void drawSoftkeyBar(UI_Display *disp, const CalcState *st) {
         labels[1] = L("Cat", "\xC4\xBF\xC2\xBC");
         labels[2] = "";
         labels[3] = "";
-        labels[4] = L("Menu", "\xB2\xCB\xB5\xA5");
+        labels[4] = st->plot_editing_fx ? "Ins" : L("Menu", "\xB2\xCB\xB5\xA5");
         labels[5] = L("Close", "\xB9\xD8\xB1\xD5");
         active_idx = 5;
         dim_others = true;
+    } else if (st->mode == MODE_SYMB) {
+        if (st->plot_editing_fx) {
+            labels[0] = "Clr";
+            labels[1] = L("Func", "\xBA\xAF\xCA\xFD");
+            labels[2] = "y";
+            labels[3] = "=";
+            labels[4] = "OK";
+            labels[5] = L("Back", "\xB7\xB5\xBB\xD8");
+            active_idx = 4;
+        } else {
+            labels[0] = L("Edit", "\xB1\xE0\xBC\xAD");
+            labels[1] = "Chk";
+            labels[2] = "Clr";
+            labels[3] = "Win";
+            labels[4] = L("Plot", "\xBB\xE6\xCD\xBC");
+            labels[5] = L("Calc", "\xBC\xC6\xCB\xE3");
+            active_idx = 4;
+        }
+    } else if (st->mode == MODE_TABLE) {
+        labels[0] = "PgUp";
+        labels[1] = "PgDn";
+        labels[2] = "x=0";
+        labels[3] = "dx<>";
+        labels[4] = (activePlotCount(st) > 2) ? "Cols" : L("Plot", "\xBB\xE6\xCD\xBC");
+        labels[5] = L("Back", "\xB7\xB5\xBB\xD8");
+        active_idx = 4;
+    } else if (st->mode == MODE_PLOT) {
+        labels[0] = st->plot_trace_mode ? L("Trace", "\xD7\xB7\xD7\xD9") : L("Pan", "\xC6\xBD\xD2\xC6");
+        labels[1] = "Z+";
+        labels[2] = "Z-";
+        labels[3] = st->plot_y_fitted ? "1:1" : L("Auto", "\xCA\xCA\xD3\xA6");
+        labels[4] = "Symb";
+        labels[5] = L("Back", "\xB7\xB5\xBB\xD8");
+        active_idx = 0;
     } else if (st->hist_focus >= 0) {
         labels[0] = "CopyE";
         labels[1] = "CopyR";
@@ -1884,13 +2415,13 @@ static void drawHistPlainResult(UI_Display *disp, CalcState *st, const CalcHistE
     const int inner_w = card_w - 11;
     const char *prefix = entry.is_error ? "[!] " : (entry.is_approx ? "~ " : "= ");
     const uint8_t fg = entry.is_error ? UI_COL_MUTED : UI_COL_INK;
-    char plain[CALC_HIST_RES_MAX];
+    size_t pfx_len = strlen(prefix);
+    memcpy(st->scratch, prefix, pfx_len);
     if (entry.is_error) {
-        copyStrSafe(plain, sizeof(plain), entry.result);
+        copyStrSafe(st->scratch + pfx_len, sizeof(st->scratch) - pfx_len, entry.result);
     } else {
-        calcFormatPlainDisplay(entry.result, plain, sizeof(plain));
+        calcFormatPlainDisplay(entry.result, st->scratch + pfx_len, sizeof(st->scratch) - pfx_len);
     }
-    snprintf(st->scratch, sizeof(st->scratch), "%s%s", prefix, plain);
 
     const int width = disp->measure_text_px(st->scratch, 12);
     if (width <= inner_w) {
@@ -2158,7 +2689,12 @@ static void drawCalcHistory(UI_Display *disp, CalcState *st) {
 static void drawCalcPopup(UI_Display *disp, CalcState *st) {
     if (st->popup == POPUP_NONE) return;
 
-    if (st->popup == POPUP_CAS || st->popup == POPUP_FUNC) {
+    if (st->popup == POPUP_CONFIRM) {
+        disp->draw_round_rect(12, 37, 232, 50, UI_COL_INK, UI_COL_WHITE);
+        disp->draw_text_centered(15, 46, 226, 12, UI_COL_INK, -1,
+                                 st->popup_sel == 7 ? "Clear all history?" : "Erase all vars incl. M1-L9?");
+        disp->draw_text_centered(15, 66, 226, 8, UI_COL_MUTED, -1, "ENTER / F5: OK     F6: Cancel");
+    } else if (st->popup == POPUP_CAS || st->popup == POPUP_FUNC) {
         const CalcTemplateItem *items =
             (st->popup == POPUP_CAS) ? kCasTemplates : kFuncTemplates;
         const int count =
@@ -2228,11 +2764,6 @@ static void drawCalcPopup(UI_Display *disp, CalcState *st) {
                 disp->draw_rect(mx + 4, ry, mw - 12, 13, -1, UI_COL_ALT_ROW);
             }
             const char *lbl = items[i];
-            if (i == 3) {
-                lbl = st->pretty_mode
-                          ? L("2D Display: ON", "2D \xB9\xAB\xCA\xBD: \xBF\xAA")
-                          : L("2D Display: OFF", "2D \xB9\xAB\xCA\xBD: \xB9\xD8");
-            }
             snprintf(st->scratch, sizeof(st->scratch), "%d. %s", i + 1, lbl);
             disp->draw_text_clipped(mx + 8, ry, mw - 20, 12,
                                     sel ? UI_COL_WHITE : UI_COL_TEXT, -1, st->scratch);
@@ -2353,10 +2884,12 @@ static void drawCalcPopup(UI_Display *disp, CalcState *st) {
             int vh = mh - 20;
 
             if (st->pretty_view_mode == 1) {
+                st->pretty_last_res_h = vh;
                 calcPrettyRenderEx(disp, e.result, vx, vy, vw, vh,
                                    st->pretty_pan_x, st->pretty_pan_y,
                                    PRETTY_ALIGN_CENTER, false, UI_COL_INK, &st->pretty_bounds);
             } else if (st->pretty_view_mode == 2) {
+                st->pretty_last_res_h = vh;
                 calcPrettyRenderEx(disp, e.expr, vx, vy, vw, vh,
                                    st->pretty_pan_x, st->pretty_pan_y,
                                    PRETTY_ALIGN_CENTER, false, UI_COL_INK, &st->pretty_bounds);
@@ -2382,40 +2915,359 @@ static void drawCalcPopup(UI_Display *disp, CalcState *st) {
                 int res_y = div_y + 2;
                 int res_h = (vy + vh) - res_y;
                 if (res_h < 16) res_h = 16;
+                st->pretty_last_res_h = res_h;
                 calcPrettyRenderEx(disp, e.result, vx, res_y, vw, res_h,
                                    st->pretty_pan_x, st->pretty_pan_y,
                                    PRETTY_ALIGN_CENTER, false, UI_COL_INK, &st->pretty_bounds);
             }
         }
     } else if (st->popup == POPUP_PLOT_CALC) {
-        const int mx = 34;
-        const int my = 19;
-        const int mw = 188;
-        const int mh = 84;
+        const int mx = 28;
+        const int my = 15;
+        const int mw = 200;
+        const int mh = 96;
+        const int vis = 6;
 
         disp->draw_round_rect(mx + 2, my + 2, mw, mh, -1, UI_COL_BORDER);
         disp->draw_round_rect(mx, my, mw, mh, UI_COL_INK, UI_COL_WHITE);
         disp->draw_rect(mx + 1, my + 1, mw - 2, 13, -1, UI_COL_INK);
-        disp->draw_text_raw(mx + 6, my + 4, 8, UI_COL_WHITE, -1, "Plot Analysis");
-        disp->draw_text_raw(mx + mw - 54, my + 4, 8, UI_COL_PILL_BG, -1, "1-5 / OK");
+        int fk = plotSlotEnabled(st, st->plot_trace_fn) ? st->plot_trace_fn : firstActivePlotSlot(st);
+        if (fk < 0) fk = 0;
+        snprintf(st->scratch, sizeof(st->scratch), "Plot Analysis (f%d)", fk + 1);
+        disp->draw_text_raw(mx + 6, my + 4, 8, UI_COL_WHITE, -1, st->scratch);
+        disp->draw_text_raw(mx + mw - 54, my + 4, 8, UI_COL_PILL_BG, -1, "1-8 / OK");
+
+        int scroll = 0;
+        if (st->popup_sel >= vis) scroll = st->popup_sel - vis + 1;
+        if (scroll > PLOT_CALC_COUNT - vis) scroll = PLOT_CALC_COUNT - vis;
 
         const char *const *items = isCn() ? kPlotCalcCn : kPlotCalcEn;
-        for (int i = 0; i < PLOT_CALC_COUNT; i++) {
-            int ry = my + 16 + i * 13;
+        for (int r = 0; r < vis; r++) {
+            int i = scroll + r;
+            if (i >= PLOT_CALC_COUNT) break;
+            int ry = my + 16 + r * 13;
+            bool sel = (i == st->popup_sel);
+            if (sel) {
+                disp->draw_round_rect(mx + 4, ry, mw - 12, 13, UI_COL_INK, UI_COL_FOCUS_BG);
+            } else if ((r & 1) != 0) {
+                disp->draw_rect(mx + 4, ry, mw - 12, 13, -1, UI_COL_ALT_ROW);
+            }
+            snprintf(st->scratch, sizeof(st->scratch), "%d. %s", i + 1, items[i]);
+            disp->draw_text_clipped(mx + 8, ry, mw - 20, 12,
+                                    sel ? UI_COL_WHITE : UI_COL_TEXT, -1, st->scratch);
+        }
+        disp->draw_scrollbar(mx + mw - 6, my + 16, vis * 13, PLOT_CALC_COUNT, vis, (uint32_t)scroll);
+    } else if (gridPopup(st->popup) && !st->grid.editing) {
+        const GridEditor &ed = st->grid;
+        const CalcGrid &g = ed.data;
+        disp->draw_round_rect(6, 15, 244, 96, UI_COL_INK, UI_COL_WHITE);
+        disp->draw_rect(7, 16, 242, 13, -1, UI_COL_INK);
+        disp->draw_text_raw(13, 19, 8, UI_COL_WHITE, -1,
+                            g.matrix ? "Matrix    M1 - M9" : "List    L1 - L9");
+        disp->draw_text_raw(166, 19, 8, UI_COL_WHITE, -1, "1-9: Edit");
+        for (int i=0; i<9; ++i) {
+            const int x=12 + i%3*78, y=33 + i/3*21;
+            const bool sel = i == g.slot;
+            const int size = g.sizes[i];
+            char info[10];
+            if (size == 255 || !size) strcpy(info, size ? "Other" : "-");
+            else if (g.matrix) snprintf(info, sizeof(info), "%dx%d", size/8, size%8);
+            else snprintf(info, sizeof(info), "%d", size);
+            snprintf(st->scratch, sizeof(st->scratch), "%c%d  %s", g.matrix ? 'M' : 'L', i+1, info);
+            disp->draw_round_rect(x, y, 76, 19, sel ? UI_COL_INK : UI_COL_BORDER,
+                                  sel ? UI_COL_FOCUS_BG : UI_COL_ALT_ROW);
+            disp->draw_text_centered(x+1, y+6, 74, 8, sel ? UI_COL_WHITE : UI_COL_INK, -1, st->scratch);
+        }
+        disp->draw_text_centered(9, 99, 238, 8, UI_COL_MUTED, -1, "F3: Op    F4: Insert    F5: Evaluate");
+    } else if (st->popup == POPUP_MATRIX) {
+        const GridEditor *m = &st->grid;
+        const int mx = 6;
+        const int my = 15;
+        const int mw = 244;
+        const int mh = 96;
+
+        disp->draw_round_rect(mx + 2, my + 2, mw, mh, -1, UI_COL_BORDER);
+        disp->draw_round_rect(mx, my, mw, mh, UI_COL_INK, UI_COL_WHITE);
+        disp->draw_rect(mx + 1, my + 1, mw - 2, 13, -1, UI_COL_INK);
+        snprintf(st->scratch, sizeof(st->scratch), "M%d%s  %dx%d [%s]", m->data.slot+1, m->dirty ? "*" : "",
+                 m->data.rows, m->data.cols, kMatOpNames[m->op % MAT_OP_COUNT]);
+        disp->draw_text_raw(mx + 6, my + 4, 8, UI_COL_WHITE, -1, st->scratch);
+        snprintf(st->scratch, sizeof(st->scratch), "SH+F1/F2: -   SH+F5: Eval");
+        int cw = disp->measure_text_px(st->scratch, 8);
+        disp->draw_text_raw(mx + mw - 6 - cw, my + 4, 8, UI_COL_PILL_BG, -1, st->scratch);
+
+        int cell_w = (mw - 12) / m->data.cols;
+        if (cell_w > 56) cell_w = 56;
+        int cell_h = 12;
+        int grid_w = cell_w * m->data.cols;
+        int gx0 = mx + (mw - grid_w) / 2;
+        int gy0 = my + 17;
+
+        for (int r = 0; r < m->data.rows; r++) {
+            for (int c = 0; c < m->data.cols; c++) {
+                int cx = gx0 + c * cell_w;
+                int cy = gy0 + r * (cell_h + 1);
+                bool sel = (r == m->r && c == m->c);
+                disp->draw_rect(cx, cy, cell_w - 1, cell_h,
+                                sel ? UI_COL_INK : UI_COL_BORDER,
+                                sel ? UI_COL_FOCUS_BG : ((r & 1) ? UI_COL_ALT_ROW : UI_COL_WHITE));
+                const char *val = m->data.cells[5*r+c][0] ? m->data.cells[5*r+c] : "0";
+                disp->draw_text_clipped(cx + 2, cy + 3, cell_w - 5, 8,
+                                        sel ? UI_COL_WHITE : UI_COL_TEXT, -1, val);
+            }
+        }
+        disp->draw_hline(mx + 4, mx + mw - 5, my + mh - 12, UI_COL_BORDER);
+        snprintf(st->scratch, sizeof(st->scratch), "R%d C%d = %s_", m->r + 1, m->c + 1,
+                 m->data.cells[5*m->r+m->c]);
+        disp->draw_text_clipped(mx + 6, my + mh - 10, mw - 12, 8, UI_COL_MUTED, -1, st->scratch);
+    } else if (st->popup == POPUP_LIST) {
+        const GridEditor *l = &st->grid;
+        const int mx = 14;
+        const int my = 15;
+        const int mw = 228;
+        const int mh = 96;
+        const int vis = 5;
+
+        disp->draw_round_rect(mx + 2, my + 2, mw, mh, -1, UI_COL_BORDER);
+        disp->draw_round_rect(mx, my, mw, mh, UI_COL_INK, UI_COL_WHITE);
+        disp->draw_rect(mx + 1, my + 1, mw - 2, 13, -1, UI_COL_INK);
+        snprintf(st->scratch, sizeof(st->scratch), "L%d%s  (%d) [%s]", l->data.slot+1, l->dirty ? "*" : "",
+                 l->data.rows, kListOpNames[l->op % LIST_OP_COUNT]);
+        disp->draw_text_raw(mx + 6, my + 4, 8, UI_COL_WHITE, -1, st->scratch);
+        disp->draw_text_raw(mx + mw - 66, my + 4, 8, UI_COL_PILL_BG, -1, "SH+F5: Eval");
+
+        for (int r = 0; r < vis; r++) {
+            int idx = l->scroll + r;
+            if (idx >= l->data.rows) break;
+            int ry = my + 17 + r * 13;
+            bool sel = (idx == l->r);
+            if (sel) {
+                disp->draw_round_rect(mx + 4, ry, mw - 14, 12, UI_COL_INK, UI_COL_FOCUS_BG);
+            } else if ((r & 1) != 0) {
+                disp->draw_rect(mx + 4, ry, mw - 14, 12, -1, UI_COL_ALT_ROW);
+            }
+            const char *val = l->data.cells[idx][0] ? l->data.cells[idx] : "_";
+            snprintf(st->scratch, sizeof(st->scratch), "[%d]  %s", idx + 1, val);
+            disp->draw_text_clipped(mx + 8, ry + 2, mw - 22, 8,
+                                    sel ? UI_COL_WHITE : UI_COL_TEXT, -1, st->scratch);
+        }
+        if (l->data.rows > vis) {
+            disp->draw_scrollbar(mx + mw - 6, my + 17, vis * 13,
+                                 (uint32_t)l->data.rows, (uint32_t)vis, (uint32_t)l->scroll);
+        }
+        disp->draw_hline(mx + 4, mx + mw - 5, my + mh - 12, UI_COL_BORDER);
+        disp->draw_text_clipped(mx + 6, my + mh - 10, mw - 12, 8, UI_COL_MUTED, -1,
+                                "ENTER: Next    F5: Save    F6: Back");
+    } else if (st->popup == POPUP_CHARS) {
+        const int mx = 10;
+        const int my = 17;
+        const int mw = 236;
+        const int mh = 92;
+        const int cols = 6;
+
+        disp->draw_round_rect(mx + 2, my + 2, mw, mh, -1, UI_COL_BORDER);
+        disp->draw_round_rect(mx, my, mw, mh, UI_COL_INK, UI_COL_WHITE);
+        disp->draw_rect(mx + 1, my + 1, mw - 2, 13, -1, UI_COL_INK);
+        disp->draw_text_raw(mx + 6, my + 4, 8, UI_COL_WHITE, -1, "Special Chars (SH+Vars)");
+        disp->draw_text_raw(mx + mw - 56, my + 4, 8, UI_COL_PILL_BG, -1, "OK:Insert");
+
+        int cw = (mw - 10) / cols;
+        int ch = 16;
+        int gx0 = mx + (mw - cw * cols) / 2;
+        for (int i = 0; i < CHARS_COUNT; i++) {
+            int r = i / cols;
+            int c = i % cols;
+            int cx = gx0 + c * cw;
+            int cy = my + 18 + r * (ch + 1);
+            bool sel = (i == st->popup_sel);
+            disp->draw_round_rect(cx, cy, cw - 2, ch,
+                                  sel ? UI_COL_INK : UI_COL_BORDER,
+                                  sel ? UI_COL_FOCUS_BG : ((r & 1) ? UI_COL_ALT_ROW : UI_COL_WHITE));
+            disp->draw_text_centered(cx + 1, cy + 4, cw - 4, 8,
+                                     sel ? UI_COL_WHITE : UI_COL_TEXT, -1, kCharsItems[i].label);
+        }
+    } else if (st->popup == POPUP_PLOT_SETUP) {
+        static const char *const kLabels[4] = { "Xmin:", "Xmax:", "Ymin:", "Ymax:" };
+        const int mx = 22;
+        const int my = 17;
+        const int mw = 212;
+        const int mh = 90;
+
+        disp->draw_round_rect(mx + 2, my + 2, mw, mh, -1, UI_COL_BORDER);
+        disp->draw_round_rect(mx, my, mw, mh, UI_COL_INK, UI_COL_WHITE);
+        disp->draw_rect(mx + 1, my + 1, mw - 2, 13, -1, UI_COL_INK);
+        disp->draw_text_raw(mx + 6, my + 4, 8, UI_COL_WHITE, -1, "Plot Window Setup");
+        disp->draw_text_raw(mx + mw - 66, my + 4, 8, UI_COL_PILL_BG, -1, "Expr ok (pi)");
+
+        for (int i = 0; i < 4; i++) {
+            int ry = my + 18 + i * 15;
+            bool sel = (i == st->form_sel);
+            disp->draw_text_raw(mx + 8, ry + 3, 8, UI_COL_TEXT, -1, kLabels[i]);
+            disp->draw_round_rect(mx + 46, ry, mw - 54, 13,
+                                  sel ? UI_COL_INK : UI_COL_BORDER,
+                                  sel ? UI_COL_SURFACE : UI_COL_WHITE);
+            snprintf(st->scratch, sizeof(st->scratch), "%s%s", st->form_buf[i], sel ? "_" : "");
+            disp->draw_text_clipped(mx + 50, ry + 3, mw - 62, 8, UI_COL_INK, -1, st->scratch);
+        }
+        disp->draw_text_centered(mx + 6, my + mh - 10, mw - 12, 8, UI_COL_MUTED, -1,
+                                 "F1:Std  F2:Trig  F3:1:1  F5:OK");
+    } else if (st->popup == POPUP_NUM_SETUP) {
+        static const char *const kLabels[2] = { "Xstart:", "Xstep:" };
+        const int mx = 26;
+        const int my = 26;
+        const int mw = 204;
+        const int mh = 66;
+
+        disp->draw_round_rect(mx + 2, my + 2, mw, mh, -1, UI_COL_BORDER);
+        disp->draw_round_rect(mx, my, mw, mh, UI_COL_INK, UI_COL_WHITE);
+        disp->draw_rect(mx + 1, my + 1, mw - 2, 13, -1, UI_COL_INK);
+        disp->draw_text_raw(mx + 6, my + 4, 8, UI_COL_WHITE, -1, "Table Setup (SH+NUM)");
+
+        for (int i = 0; i < 2; i++) {
+            int ry = my + 19 + i * 17;
+            bool sel = (i == st->form_sel);
+            disp->draw_text_raw(mx + 8, ry + 3, 8, UI_COL_TEXT, -1, kLabels[i]);
+            disp->draw_round_rect(mx + 56, ry, mw - 64, 14,
+                                  sel ? UI_COL_INK : UI_COL_BORDER,
+                                  sel ? UI_COL_SURFACE : UI_COL_WHITE);
+            snprintf(st->scratch, sizeof(st->scratch), "%s%s", st->form_buf[i], sel ? "_" : "");
+            disp->draw_text_clipped(mx + 60, ry + 3, mw - 72, 8, UI_COL_INK, -1, st->scratch);
+        }
+        disp->draw_text_centered(mx + 6, my + mh - 11, mw - 12, 8, UI_COL_MUTED, -1,
+                                 "UP/DN:Field  ENTER/F5:Apply");
+    } else if (st->popup == POPUP_JUMP_X) {
+        const int mx = 30;
+        const int my = 32;
+        const int mw = 196;
+        const int mh = 54;
+
+        disp->draw_round_rect(mx + 2, my + 2, mw, mh, -1, UI_COL_BORDER);
+        disp->draw_round_rect(mx, my, mw, mh, UI_COL_INK, UI_COL_WHITE);
+        disp->draw_rect(mx + 1, my + 1, mw - 2, 13, -1, UI_COL_INK);
+        disp->draw_text_raw(mx + 6, my + 4, 8, UI_COL_WHITE, -1, "Jump Trace to x =");
+
+        disp->draw_round_rect(mx + 8, my + 19, mw - 16, 15, UI_COL_INK, UI_COL_SURFACE);
+        snprintf(st->scratch, sizeof(st->scratch), "%s_", st->form_buf[0]);
+        disp->draw_text_clipped(mx + 12, my + 23, mw - 24, 8, UI_COL_INK, -1, st->scratch);
+        disp->draw_text_centered(mx + 6, my + 40, mw - 12, 8, UI_COL_MUTED, -1,
+                                 "Supports pi, e, /  [ENTER] Go");
+    } else if (st->popup == POPUP_MODES) {
+        const int mx = 26;
+        const int my = 17;
+        const int mw = 204;
+        const int mh = 90;
+
+        disp->draw_round_rect(mx + 2, my + 2, mw, mh, -1, UI_COL_BORDER);
+        disp->draw_round_rect(mx, my, mw, mh, UI_COL_INK, UI_COL_WHITE);
+        disp->draw_rect(mx + 1, my + 1, mw - 2, 13, -1, UI_COL_INK);
+        disp->draw_text_raw(mx + 6, my + 4, 8, UI_COL_WHITE, -1, "Modes (SH+HOME)");
+        disp->draw_text_raw(mx + mw - 54, my + 4, 8, UI_COL_PILL_BG, -1, "OK:Toggle");
+
+        char contrast_row[28];
+        snprintf(contrast_row, sizeof(contrast_row), "Contrast: %d (L/R)", config_get_contrast());
+        const char *rows[5] = {
+            st->deg_mode ? "Angle: Degrees (DEG)" : "Angle: Radians (RAD)",
+            st->approx_mode ? "Format: Decimal (DEC)" : "Format: Exact (EXACT)",
+            st->pretty_mode ? "2D Math Display: ON" : "2D Math Display: OFF",
+            isCn() ? "Language: Chinese" : "Language: English",
+            contrast_row
+        };
+        for (int i = 0; i < 5; i++) {
+            int ry = my + 17 + i * 14;
             bool sel = (i == st->popup_sel);
             if (sel) {
                 disp->draw_round_rect(mx + 4, ry, mw - 8, 13, UI_COL_INK, UI_COL_FOCUS_BG);
             } else if ((i & 1) != 0) {
                 disp->draw_rect(mx + 4, ry, mw - 8, 13, -1, UI_COL_ALT_ROW);
             }
-            snprintf(st->scratch, sizeof(st->scratch), "%d. %s", i + 1, items[i]);
-            disp->draw_text_clipped(mx + 8, ry, mw - 16, 12,
-                                    sel ? UI_COL_WHITE : UI_COL_TEXT, -1, st->scratch);
+            disp->draw_text_clipped(mx + 8, ry + 3, mw - 16, 8,
+                                    sel ? UI_COL_WHITE : UI_COL_TEXT, -1, rows[i]);
         }
+    } else if (st->popup == POPUP_HELP) {
+        static const char *const kHelpPage0[6] = {
+            "SYMB: f1..f4  PLOT: Graph  NUM: Table",
+            "SH+PLOT: Window   SH+NUM: Table Setup",
+            "SH+4: M1-M9     SH+7: L1-L9",
+            "SH+Vars: Chars    SH+Math: CAS Tmpl",
+            "SH+(: Copy        SH+): Paste",
+            "HOME: Calc   VIEWS: SYMB   APPS: Apps"
+        };
+        static const char *const kHelpPage1[6] = {
+            "Plot: UP/DN switch curve/branch",
+            "Plot: 1..4 jump Trace to f1..f4",
+            "Plot: MATH=Analysis  +/-=Zoom  BS=1:1",
+            "SH+1: :=   SH+(-): abs()  SH++: sum()",
+            "SH+a b/c: *pi/180   SH+,: Free RAM",
+            "SH+ALPHA: a-z/A-Z   ON: Cancel/Clear"
+        };
+        const int mx = 6;
+        const int my = 15;
+        const int mw = 244;
+        const int mh = 95;
+
+        disp->draw_round_rect(mx + 2, my + 2, mw, mh, -1, UI_COL_BORDER);
+        disp->draw_round_rect(mx, my, mw, mh, UI_COL_INK, UI_COL_WHITE);
+        disp->draw_rect(mx + 1, my + 1, mw - 2, 13, -1, UI_COL_INK);
+        snprintf(st->scratch, sizeof(st->scratch), "Keymap Help (%d/2)", (st->help_page & 1) + 1);
+        disp->draw_text_raw(mx + 6, my + 4, 8, UI_COL_WHITE, -1, st->scratch);
+        disp->draw_text_raw(mx + mw - 72, my + 4, 8, UI_COL_PILL_BG, -1, "L/R:Page F6:X");
+
+        const char *const *lines = (st->help_page & 1) ? kHelpPage1 : kHelpPage0;
+        for (int i = 0; i < 6; i++) {
+            disp->draw_text_clipped(mx + 6, my + 18 + i * 12, mw - 12, 8, UI_COL_TEXT, -1, lines[i]);
+        }
+    }
+    if (gridPopup(st->popup) && (st->grid.confirm || st->grid.pending)) {
+        const GridEditor &ed = st->grid;
+        char name[3];
+        ed.data.name(name);
+        snprintf(st->scratch, sizeof(st->scratch), ed.confirm ?
+                 (ed.editing ? "Discard changes to %s?" : "Clear %s?") :
+                 (ed.data.cmd == GRID_SAVE || ed.data.cmd == GRID_CLEAR ? "Saving %s..." : "Loading %s..."), name);
+        disp->draw_round_rect(20, 45, 216, 32, UI_COL_INK, UI_COL_WHITE);
+        disp->draw_text_centered(23, 55, 210, 12, UI_COL_INK, -1, st->scratch);
     }
 }
 
-static void __attribute__((target("arm"), optimize("O2")))
+// The marker is the last layer of a settled canvas. Keep only the pixels
+// it covers, so horizontal Trace never needs a second framebuffer.
+static void drawTraceMarker(UI_Display *disp, CalcState *st, double y, bool restore) {
+    disp->setClip(PLOT_X0, PLOT_Y0, PLOT_X1, PLOT_Y1);
+    if (restore && st->marker_x >= 0) {
+        for (int j = 0; j < 11; ++j) {
+            for (int i = 0; i < 11; ++i) {
+                disp->draw_point(st->marker_x + i - 5, st->marker_y + j - 5, st->marker_bg[j][i]);
+            }
+        }
+    }
+    st->marker_x = -1;
+    int py;
+    if (st->plot_trace_mode && plotSlotEnabled(st, st->plot_trace_fn) &&
+        plotSamplesMatchView(st, st->plot_trace_fn) &&
+        plotMapY(y, st->plot_y_min, st->plot_y_max, &py)) {
+        const int cx = st->trace_px;
+        const bool visible = py >= PLOT_Y0 && py <= PLOT_Y1;
+        if (!visible) py = py < PLOT_Y0 ? PLOT_Y0 + 1 : PLOT_Y1 - 2;
+        st->marker_x = cx;
+        st->marker_y = py;
+        for (int j = 0; j < 11; ++j)
+            for (int i = 0; i < 11; ++i)
+                st->marker_bg[j][i] = disp->pixelAt(cx + i - 5, py + j - 5);
+        if (visible) {
+            disp->draw_hline(cx - 5, cx - 3, py, UI_COL_INK);
+            disp->draw_hline(cx + 3, cx + 5, py, UI_COL_INK);
+            disp->draw_vline(cx, py - 5, py - 3, UI_COL_INK);
+            disp->draw_vline(cx, py + 3, py + 5, UI_COL_INK);
+            disp->draw_rect(cx - 2, py - 2, 5, 5, UI_COL_INK, UI_COL_WHITE);
+            disp->draw_point(cx, py, UI_COL_BLACK);
+        } else {
+            disp->draw_rect(cx - 1, py, 3, 2, -1, UI_COL_INK);
+        }
+    }
+    disp->resetClip();
+}
+
+static CALC_DRAW_FAST void
 drawPlotCanvas(UI_Display *disp, CalcState *st) {
     disp->setClip(PLOT_X0, PLOT_Y0, PLOT_X1, PLOT_Y1);
     disp->draw_box(PLOT_X0, PLOT_Y0, PLOT_X1, PLOT_Y1, -1, UI_COL_WHITE);
@@ -2443,7 +3295,7 @@ drawPlotCanvas(UI_Display *disp, CalcState *st) {
             int px = fastPlotRound((gx - x_min) * x_scale);
             if (px >= PLOT_X0 && px <= PLOT_X1) {
                 for (int py = PLOT_Y0 + 1; py <= PLOT_Y1 - 1; py += 3) {
-                    disp->draw_point((uint32_t)px, (uint32_t)py, UI_COL_PILL_BG);
+                    disp->draw_point((uint32_t)px, (uint32_t)py, UI_COL_SURFACE);
                 }
             }
         }
@@ -2455,24 +3307,24 @@ drawPlotCanvas(UI_Display *disp, CalcState *st) {
             int py = PLOT_Y0 + fastPlotRound((y_max - gy) * y_scale);
             if (py >= PLOT_Y0 && py <= PLOT_Y1) {
                 for (int px = PLOT_X0 + 1; px <= PLOT_X1 - 1; px += 3) {
-                    disp->draw_point((uint32_t)px, (uint32_t)py, UI_COL_PILL_BG);
+                    disp->draw_point((uint32_t)px, (uint32_t)py, UI_COL_SURFACE);
                 }
             }
         }
 
-        /* Solid axes at x=0 and y=0 with crisp unit ticks */
+        /* Solid muted axes at x=0 and y=0 with crisp unit ticks */
         int ax_x = -1;
         if (x_min <= 0.0 && x_max >= 0.0) {
             ax_x = fastPlotRound((0.0 - x_min) * x_scale);
             if (ax_x >= PLOT_X0 && ax_x <= PLOT_X1) {
-                disp->draw_vline(ax_x, PLOT_Y0, PLOT_Y1, UI_COL_BORDER);
+                disp->draw_vline(ax_x, PLOT_Y0, PLOT_Y1, UI_COL_PILL_BG);
                 double ty0 = ceil(y_min / tick_step_y) * tick_step_y;
                 for (int n = 0; n < 32; n++) {
                     double gy = ty0 + (double)n * tick_step_y;
                     if (gy > y_max + 1e-9 * tick_step_y) break;
                     int py = PLOT_Y0 + fastPlotRound((y_max - gy) * y_scale);
                     if (py >= PLOT_Y0 && py <= PLOT_Y1) {
-                        disp->draw_hline(ax_x - 1, ax_x + 1, py, UI_COL_MUTED);
+                        disp->draw_hline(ax_x - 1, ax_x + 1, py, UI_COL_BORDER);
                     }
                 }
             }
@@ -2482,29 +3334,30 @@ drawPlotCanvas(UI_Display *disp, CalcState *st) {
         if (y_min <= 0.0 && y_max >= 0.0) {
             ax_y = PLOT_Y0 + fastPlotRound((y_max - 0.0) * y_scale);
             if (ax_y >= PLOT_Y0 && ax_y <= PLOT_Y1) {
-                disp->draw_hline(PLOT_X0, PLOT_X1, ax_y, UI_COL_BORDER);
+                disp->draw_hline(PLOT_X0, PLOT_X1, ax_y, UI_COL_PILL_BG);
                 double tx0 = ceil(x_min / tick_step_x) * tick_step_x;
                 for (int n = 0; n < 32; n++) {
                     double gx = tx0 + (double)n * tick_step_x;
                     if (gx > x_max + 1e-9 * tick_step_x) break;
                     int px = fastPlotRound((gx - x_min) * x_scale);
                     if (px >= PLOT_X0 && px <= PLOT_X1) {
-                        disp->draw_vline(px, ax_y - 1, ax_y + 1, UI_COL_MUTED);
+                        disp->draw_vline(px, ax_y - 1, ax_y + 1, UI_COL_BORDER);
                     }
                 }
             }
         }
 
-        /* Function curves: f2 (dashed muted) drawn under f1 (solid 2px black) */
-        for (int pass = 1; pass >= 0; pass--) {
+        /* Function curves: solid 2px grayscale shades f4 (lightest) down to f1 (black) */
+        for (int pass = CALC_PLOT_SLOTS - 1; pass >= 0; pass--) {
             if (!plotSamplesMatchView(st, pass)) {
                 continue;
             }
             const CalcPlotData &pdata = st->plot_data[pass];
-            uint8_t col = (pass == 0) ? UI_COL_BLACK : UI_COL_MUTED;
-            bool thick = (pass == 0);
+            uint8_t col = kPlotCurveCol[pass];
+            bool thick = true;
 
             if (pdata.is_implicit) {
+                if (pdata.implicit_bits == NULL) continue;
                 const int stride = CALC_PLOT_IMPL_W / 8;
                 for (int py = 0; py < CALC_PLOT_IMPL_H; py++) {
                     const uint8_t *row = pdata.implicit_bits + py * stride;
@@ -2554,17 +3407,14 @@ drawPlotCanvas(UI_Display *disp, CalcState *st) {
                 bool cur_ok = isfinite(cur_y);
 
                 if (cur_ok) {
-                    bool draw_px = (pass == 0) || ((px & 2) == 0);
                     if (has_prev) {
                         if (!((prev_y < y_min && cur_y < y_min) ||
                               (prev_y > y_max && cur_y > y_max))) {
                             double ady = fabs(cur_y - prev_y);
                             if (ady <= 0.30 * y_span) {
-                                if (draw_px) {
-                                    drawClippedMathSegment(disp, prev_x, prev_y, cur_x, cur_y,
-                                                           x_min, x_max, y_min, y_max,
-                                                           x_scale, y_scale, col, thick);
-                                }
+                                drawClippedMathSegment(disp, prev_x, prev_y, cur_x, cur_y,
+                                                       x_min, x_max, y_min, y_max,
+                                                       x_scale, y_scale, col, thick);
                             } else if (rpn_ok) {
                                 double x_mid = 0.5 * (prev_x + cur_x);
                                 double y_mid = 0.0;
@@ -2574,14 +3424,12 @@ drawPlotCanvas(UI_Display *disp, CalcState *st) {
                                               fabs(y_mid) < 1e30;
                                 if (mid_ok && y_mid > lo && y_mid < hi) {
                                     /* Smooth monotonic steep curve (e.g. ln(x), exp(x), 1/x^2): connect via midpoint */
-                                    if (draw_px) {
-                                        drawClippedMathSegment(disp, prev_x, prev_y, x_mid, y_mid,
-                                                               x_min, x_max, y_min, y_max,
-                                                               x_scale, y_scale, col, thick);
-                                        drawClippedMathSegment(disp, x_mid, y_mid, cur_x, cur_y,
-                                                               x_min, x_max, y_min, y_max,
-                                                               x_scale, y_scale, col, thick);
-                                    }
+                                    drawClippedMathSegment(disp, prev_x, prev_y, x_mid, y_mid,
+                                                           x_min, x_max, y_min, y_max,
+                                                           x_scale, y_scale, col, thick);
+                                    drawClippedMathSegment(disp, x_mid, y_mid, cur_x, cur_y,
+                                                           x_min, x_max, y_min, y_max,
+                                                           x_scale, y_scale, col, thick);
                                 } else {
                                     /* Pole or jump discontinuity: never bridge across pole; extend visible branches */
                                     drawPoleBranch(disp, st->engine, pass, st->deg_mode,
@@ -2596,14 +3444,14 @@ drawPlotCanvas(UI_Display *disp, CalcState *st) {
                             } else {
                                 bool opp_sides = ((prev_y > y_max && cur_y < y_min) ||
                                                   (prev_y < y_min && cur_y > y_max));
-                                if (!opp_sides && ady < 3.0 * y_span && draw_px) {
+                                if (!opp_sides && ady < 3.0 * y_span) {
                                     drawClippedMathSegment(disp, prev_x, prev_y, cur_x, cur_y,
                                                            x_min, x_max, y_min, y_max,
                                                            x_scale, y_scale, col, thick);
                                 }
                             }
                         }
-                    } else if (draw_px) {
+                    } else {
                         drawClippedMathSegment(disp, cur_x, cur_y, cur_x, cur_y,
                                                x_min, x_max, y_min, y_max,
                                                x_scale, y_scale, col, thick);
@@ -2627,30 +3475,6 @@ drawPlotCanvas(UI_Display *disp, CalcState *st) {
             }
         }
 
-        /* Trace is only drawn over samples for the current window. */
-        int tfn = (st->plot_trace_fn == 1 && st->plot_active[1]) ? 1 : 0;
-        if (st->plot_trace_mode && !st->plot_editing_fx && plotSamplesMatchView(st, tfn)) {
-            double tx = 0.0, ty = NAN;
-            if (plotGetTracePoint(st, &tx, &ty)) {
-                int py = 0;
-                if (plotMapY(ty, y_min, y_max, &py)) {
-                    int cx = st->trace_px;
-                    if (py >= PLOT_Y0 && py <= PLOT_Y1) {
-                        /* Crisp ringed crosshair */
-                        disp->draw_hline(cx - 5, cx - 3, py, UI_COL_INK);
-                        disp->draw_hline(cx + 3, cx + 5, py, UI_COL_INK);
-                        disp->draw_vline(cx, py - 5, py - 3, UI_COL_INK);
-                        disp->draw_vline(cx, py + 3, py + 5, UI_COL_INK);
-                        disp->draw_rect(cx - 2, py - 2, 5, 5, UI_COL_INK, UI_COL_WHITE);
-                        disp->draw_point((uint32_t)cx, (uint32_t)py, UI_COL_BLACK);
-                    } else {
-                        /* Offscreen Y indicator arrow at top/bottom edge */
-                        int ey = (py < PLOT_Y0) ? (PLOT_Y0 + 1) : (PLOT_Y1 - 2);
-                        disp->draw_rect(cx - 1, ey, 3, 2, -1, UI_COL_INK);
-                    }
-                }
-            }
-        }
     }
 
     /* Corner labels on subtle white backing boxes for crisp legibility */
@@ -2676,31 +3500,70 @@ drawPlotCanvas(UI_Display *disp, CalcState *st) {
         disp->draw_rect(bx, PLOT_Y1 - 10, xw + 3, 10, -1, UI_COL_WHITE);
         disp->draw_text_clipped(bx + 2, PLOT_Y1 - 9, xw, 8, UI_COL_MUTED, -1, xlbl);
 
-        int max_fw = bx - 6;
-        if (max_fw > 24) {
-            if (st->plot_active[1] && st->plot_expr[1][0] != '\0') {
-                snprintf(st->scratch, sizeof(st->scratch), "f1=%s f2=%s",
-                         st->plot_expr[0], st->plot_expr[1]);
+        /* Bottom-left grayscale swatch legend for active curves */
+        int max_lx = bx - 3;
+        int active_n = activePlotCount(st);
+        if (active_n > 0 && max_lx > 20) {
+            if (active_n == 1) {
+                int s = firstActivePlotSlot(st);
+                snprintf(st->scratch, sizeof(st->scratch), "f%d=%s", s + 1, st->plot_expr[s]);
+                int fw = disp->measure_text_px(st->scratch, 8);
+                if (fw > max_lx - 12) fw = max_lx - 12;
+                if (fw > 8) {
+                    disp->draw_rect(1, PLOT_Y1 - 10, fw + 12, 10, -1, UI_COL_WHITE);
+                    drawCurveSwatch(disp, 3, PLOT_Y1 - 8, s, true);
+                    disp->draw_text_clipped(11, PLOT_Y1 - 9, fw, 8, UI_COL_MUTED, -1, st->scratch);
+                }
             } else {
-                snprintf(st->scratch, sizeof(st->scratch), "f1=%s", st->plot_expr[0]);
+                int vis_slots[CALC_PLOT_SLOTS];
+                int vis_n = 0;
+                int lx = 2;
+                for (int s = 0; s < CALC_PLOT_SLOTS; s++) {
+                    if (!plotSlotEnabled(st, s)) continue;
+                    if (lx + 23 > max_lx) break;
+                    vis_slots[vis_n++] = s;
+                    lx += 23;
+                }
+                if (vis_n > 0) {
+                    int legend_w = vis_n * 23 + 1;
+                    if (legend_w > max_lx - 1) legend_w = max_lx - 1;
+                    disp->draw_rect(1, PLOT_Y1 - 10, legend_w, 10, -1, UI_COL_WHITE);
+                    lx = 2;
+                    for (int i = 0; i < vis_n; i++) {
+                        int s = vis_slots[i];
+                        drawCurveSwatch(disp, lx + 1, PLOT_Y1 - 8, s, true);
+                        char tag[4] = { 'f', (char)('1' + s), '\0', '\0' };
+                        uint8_t fg = (s == st->plot_trace_fn) ? UI_COL_INK : UI_COL_MUTED;
+                        disp->draw_text_raw(lx + 9, PLOT_Y1 - 9, 8, fg, -1, tag);
+                        lx += 23;
+                    }
+                }
             }
-            int fw = disp->measure_text_px(st->scratch, 8);
-            if (fw > max_fw) fw = max_fw;
-            disp->draw_rect(1, PLOT_Y1 - 10, fw + 3, 10, -1, UI_COL_WHITE);
-            disp->draw_text_clipped(3, PLOT_Y1 - 9, fw, 8, UI_COL_MUTED, -1, st->scratch);
         }
     }
 
-    /* Error card if f1 plot compile failed */
-    if (!st->plot_data[0].valid && !plotSlotPending(st, 0) && !st->plot_editing_fx &&
-        st->plot_data[0].err_msg[0] != '\0') {
-        disp->draw_round_rect(22, 34, 212, 42, UI_COL_INK, UI_COL_WHITE);
-        disp->draw_text_centered(26, 41, 204, 12, UI_COL_INK, -1, st->plot_data[0].err_msg);
-        disp->draw_text_centered(26, 58, 204, 8, UI_COL_MUTED, -1, "Press [F5] to edit f1/f2");
+    /* Error card if all enabled curves failed */
+    {
+        bool any_valid = false;
+        bool any_pending = false;
+        const char *first_err = NULL;
+        for (int s = 0; s < CALC_PLOT_SLOTS; s++) {
+            if (!plotSlotEnabled(st, s)) continue;
+            if (plotSlotPending(st, s)) any_pending = true;
+            else if (st->plot_data[s].valid) any_valid = true;
+            else if (first_err == NULL && st->plot_data[s].err_msg[0] != '\0') {
+                first_err = st->plot_data[s].err_msg;
+            }
+        }
+        if (!any_valid && !any_pending && first_err != NULL && st->popup == POPUP_NONE) {
+            disp->draw_round_rect(22, 34, 212, 42, UI_COL_INK, UI_COL_WHITE);
+            disp->draw_text_centered(26, 41, 204, 12, UI_COL_INK, -1, first_err);
+            disp->draw_text_centered(26, 58, 204, 8, UI_COL_MUTED, -1, "Press [SYMB] / [F5] to edit");
+        }
     }
 
-    /* Transient toast on Plot (e.g. Root / Min / Max / Intersect result) */
-    if (!st->plot_pending && !st->plot_editing_fx && st->popup == POPUP_NONE &&
+    /* Transient toast on Plot (e.g. Root / Min / Max / Intersect / Slope result) */
+    if (!st->plot_pending && st->popup == POPUP_NONE &&
         st->toast_until_ms != 0U && (int32_t)(ll_get_time_ms() - st->toast_until_ms) < 0) {
         int tw = disp->measure_text_px(st->toast_msg, 8) + 14;
         if (tw < 92) tw = 92;
@@ -2722,32 +3585,86 @@ drawPlotCanvas(UI_Display *disp, CalcState *st) {
         disp->draw_text_centered(38, 24, 178, 8, UI_COL_INK, -1, kPlotBusy[st->busy_anim % 3U]);
     }
 
-    /* Inline floating f1(x)/f2(x) editor card */
+    disp->resetClip();
+}
+
+static void drawSymbView(UI_Display *disp, CalcState *st) {
+    disp->setClip(0, UI_CONTENT_Y, LCD_PIX_W - 1, UI_CONTENT_Y + UI_CONTENT_H - 1);
+    disp->draw_box(0, UI_CONTENT_Y, LCD_PIX_W - 1, UI_CONTENT_Y + UI_CONTENT_H - 1, -1, UI_COL_WHITE);
+
+    for (int s = 0; s < CALC_PLOT_SLOTS; s++) {
+        int ry = UI_CONTENT_Y + 3 + s * 19;
+        bool sel = (s == st->symb_sel);
+        bool en = plotSlotEnabled(st, s);
+        if (sel) {
+            disp->draw_round_rect(3, ry, LCD_PIX_W - 6, 17, UI_COL_INK, UI_COL_SURFACE);
+            disp->draw_rect(4, ry + 2, 2, 13, -1, UI_COL_INK);
+        } else {
+            disp->draw_hline(6, LCD_PIX_W - 7, ry + 18, UI_COL_PILL_BG);
+        }
+
+        /* Checkbox [x] / [ ] */
+        disp->draw_rect(9, ry + 4, 9, 9, UI_COL_INK, en ? UI_COL_INK : UI_COL_WHITE);
+        if (en) {
+            disp->draw_char_ascii(11, ry + 5, 'x', 8, UI_COL_WHITE, -1);
+        }
+
+        /* 6x6 grayscale swatch */
+        drawCurveSwatch(disp, 22, ry + 6, s, en);
+
+        /* f1..f4 label */
+        char flbl[6];
+        snprintf(flbl, sizeof(flbl), "f%d:", s + 1);
+        disp->draw_text_raw(31, ry + 3, 12, UI_COL_INK, -1, flbl);
+
+        /* Status badge on right */
+        const char *badge = "";
+        if (st->plot_expr[s][0] != '\0') {
+            if (plotSlotPending(st, s)) badge = "...";
+            else if (st->plot_data[s].err_msg[0] != '\0' && !st->plot_data[s].valid) badge = "!Err";
+            else if (st->plot_data[s].is_implicit || strchr(st->plot_expr[s], '=') != NULL) badge = "eq";
+        }
+        int bw = badge[0] ? (disp->measure_text_px(badge, 8) + 4) : 0;
+        if (bw > 0) {
+            disp->draw_text_raw(LCD_PIX_W - 6 - bw, ry + 5, 8, UI_COL_MUTED, -1, badge);
+        }
+
+        int expr_x = 50;
+        int expr_w = LCD_PIX_W - expr_x - 8 - bw;
+        if (st->plot_expr[s][0] != '\0') {
+            disp->draw_text_clipped(expr_x, ry + 3, expr_w, 12,
+                                    en ? UI_COL_INK : UI_COL_MUTED, -1, st->plot_expr[s]);
+        } else {
+            disp->draw_text_clipped(expr_x, ry + 5, expr_w, 8, UI_COL_BORDER, -1, "(empty)");
+        }
+    }
+
+    /* Bottom hint bar inside Symb content area (y=94..107) */
+    disp->draw_hline(4, LCD_PIX_W - 5, UI_CONTENT_Y + 80, UI_COL_BORDER);
+    disp->draw_text_centered(4, UI_CONTENT_Y + 83, LCD_PIX_W - 8, 8, UI_COL_MUTED, -1,
+                             "ENTER:Edit  F2:Chk  F4:Win  F5/PLOT:Draw");
+
+    /* Inline edit box overlay when editing selected slot */
     if (st->plot_editing_fx) {
-        const int mx = 10;
-        const int my = 31;
-        const int mw = 236;
-        const int mh = 56;
+        const int mx = 8;
+        const int my = 32;
+        const int mw = 240;
+        const int mh = 54;
 
         disp->draw_round_rect(mx + 2, my + 2, mw, mh, -1, UI_COL_BORDER);
         disp->draw_round_rect(mx, my, mw, mh, UI_COL_INK, UI_COL_WHITE);
         disp->draw_rect(mx + 1, my + 1, mw - 2, 13, -1, UI_COL_INK);
-        snprintf(st->scratch, sizeof(st->scratch), "Plot f%d =/expr (UP/DN: f1/f2)",
-                 st->plot_edit_slot + 1);
+        snprintf(st->scratch, sizeof(st->scratch), "Edit f%d(x) or F(x,y)=0", st->plot_edit_slot + 1);
         disp->draw_text_raw(mx + 6, my + 4, 8, UI_COL_WHITE, -1, st->scratch);
 
         drawEditorBox(disp, &st->plot_edit,
-                      mx + 6, my + 19, mw - 12, 16,
-                      mx + 10, my + 21, 36,
+                      mx + 6, my + 18, mw - 12, 16,
+                      mx + 10, my + 20, 36,
                       true, st->cursor_visible);
 
-        disp->setClip(PLOT_X0, PLOT_Y0, PLOT_X1, PLOT_Y1);
-        disp->draw_text_centered(mx + 6, my + 41, mw - 12, 8, UI_COL_MUTED, -1,
-                                 "[ENTER] Plot   [F1] Switch f1/f2");
-    }
-
-    if (st->popup == POPUP_PLOT_CALC) {
-        drawCalcPopup(disp, st);
+        disp->setClip(0, UI_CONTENT_Y, LCD_PIX_W - 1, UI_CONTENT_Y + UI_CONTENT_H - 1);
+        disp->draw_text_centered(mx + 6, my + 39, mw - 12, 8, UI_COL_MUTED, -1,
+                                 "[ENTER] Save   [F3] y   [F4] =");
     }
 
     disp->resetClip();
@@ -2782,44 +3699,69 @@ static void drawTableView(UI_Display *disp, CalcState *st) {
     disp->setClip(0, UI_CONTENT_Y, LCD_PIX_W - 1, UI_CONTENT_Y + UI_CONTENT_H - 1);
     disp->draw_box(0, UI_CONTENT_Y, LCD_PIX_W - 1, UI_CONTENT_Y + UI_CONTENT_H - 1, -1, UI_COL_WHITE);
 
-    bool has_f2 = (st->plot_active[1] && st->plot_expr[1][0] != '\0');
+    int active_slots[CALC_PLOT_SLOTS];
+    int active_n = 0;
+    for (int s = 0; s < CALC_PLOT_SLOTS; s++) {
+        if (plotSlotEnabled(st, s)) active_slots[active_n++] = s;
+    }
+    if (active_n == 0) {
+        disp->resetClip();
+        return;
+    }
+    int max_off = (active_n > 2) ? (active_n - 2) : 0;
+    if (st->table_col_offset < 0) st->table_col_offset = 0;
+    if (st->table_col_offset > max_off) st->table_col_offset = max_off;
+
+    int slotA = active_slots[st->table_col_offset];
+    bool has_B = (st->table_col_offset + 1 < active_n);
+    int slotB = has_B ? active_slots[st->table_col_offset + 1] : -1;
+
     int col_x = 4;
-    int col_f1 = has_f2 ? 84 : 112;
+    int col_f1 = has_B ? 84 : 112;
     int col_f2 = 170;
 
     /* Column header row (y=14..26) */
     disp->draw_box(0, UI_CONTENT_Y, LCD_PIX_W - 1, UI_CONTENT_Y + 12, -1, UI_COL_SURFACE);
     disp->draw_hline(0, LCD_PIX_W - 1, UI_CONTENT_Y + 13, UI_COL_BORDER);
     disp->draw_text_raw(col_x + 4, UI_CONTENT_Y + 3, 8, UI_COL_INK, -1, "x");
-    disp->draw_text_clipped(col_f1 + 4, UI_CONTENT_Y + 3, has_f2 ? 80 : 136, 8, UI_COL_INK, -1, "f1(x)");
-    if (has_f2) {
-        disp->draw_text_clipped(col_f2 + 4, UI_CONTENT_Y + 3, 80, 8, UI_COL_MUTED, -1, "f2(x)");
+
+    char hdrA[12];
+    snprintf(hdrA, sizeof(hdrA), "f%d(x)", slotA + 1);
+    drawCurveSwatch(disp, col_f1 + 4, UI_CONTENT_Y + 4, slotA, true);
+    disp->draw_text_clipped(col_f1 + 13, UI_CONTENT_Y + 3, has_B ? 70 : 126, 8, UI_COL_INK, -1, hdrA);
+    if (has_B) {
+        char hdrB[12];
+        snprintf(hdrB, sizeof(hdrB), "f%d(x)", slotB + 1);
+        drawCurveSwatch(disp, col_f2 + 4, UI_CONTENT_Y + 4, slotB, true);
+        disp->draw_text_clipped(col_f2 + 13, UI_CONTENT_Y + 3, 70, 8, UI_COL_INK, -1, hdrB);
     }
 
     /* Vertical dividers */
     disp->draw_vline(col_f1, UI_CONTENT_Y, UI_CONTENT_Y + UI_CONTENT_H - 1, UI_COL_BORDER);
-    if (has_f2) {
+    if (has_B) {
         disp->draw_vline(col_f2, UI_CONTENT_Y, UI_CONTENT_Y + UI_CONTENT_H - 1, UI_COL_BORDER);
     }
 
-    double step = kTableSteps[st->table_step_idx % TABLE_STEP_COUNT];
+    double step = (st->table_custom_step > 0.0)
+                      ? st->table_custom_step
+                      : kTableSteps[st->table_step_idx % TABLE_STEP_COUNT];
     for (int r = 0; r < 6; r++) {
         int ry = UI_CONTENT_Y + 15 + r * 13;
         if ((r & 1) != 0) {
             disp->draw_box(0, (uint32_t)ry, LCD_PIX_W - 1, (uint32_t)(ry + 12), -1, UI_COL_ALT_ROW);
             disp->draw_vline(col_f1, ry, ry + 12, UI_COL_BORDER);
-            if (has_f2) disp->draw_vline(col_f2, ry, ry + 12, UI_COL_BORDER);
+            if (has_B) disp->draw_vline(col_f2, ry, ry + 12, UI_COL_BORDER);
         }
 
         double xv = st->table_x0 + step * (double)r;
         char bx[20], b1[20], b2[20];
         formatCompactNum(xv, bx, sizeof(bx));
-        formatTableValue(st, 0, xv, b1, sizeof(b1));
+        formatTableValue(st, slotA, xv, b1, sizeof(b1));
         disp->draw_text_clipped(col_x + 2, ry + 2, col_f1 - col_x - 4, 8, UI_COL_TEXT, -1, bx);
-        disp->draw_text_clipped(col_f1 + 4, ry + 2, (has_f2 ? col_f2 : LCD_PIX_W) - col_f1 - 6, 8, UI_COL_INK, -1, b1);
-        if (has_f2) {
-            formatTableValue(st, 1, xv, b2, sizeof(b2));
-            disp->draw_text_clipped(col_f2 + 4, ry + 2, LCD_PIX_W - col_f2 - 6, 8, UI_COL_MUTED, -1, b2);
+        disp->draw_text_clipped(col_f1 + 4, ry + 2, (has_B ? col_f2 : LCD_PIX_W) - col_f1 - 6, 8, UI_COL_INK, -1, b1);
+        if (has_B) {
+            formatTableValue(st, slotB, xv, b2, sizeof(b2));
+            disp->draw_text_clipped(col_f2 + 4, ry + 2, LCD_PIX_W - col_f2 - 6, 8, UI_COL_TEXT, -1, b2);
         }
     }
 
@@ -2856,18 +3798,35 @@ static void renderScreen(UI_Display *disp, CalcState *st) {
         if (mask & CALC_DIRTY_SOFT) {
             drawSoftkeyBar(disp, st);
         }
-    } else if (st->mode == MODE_TABLE) {
+    } else if (mask == CALC_DIRTY_TOP) {
         drawTopBar(disp, st);
-        drawTableView(disp, st);
-        drawSoftkeyBar(disp, st);
     } else {
-        if (mask == CALC_DIRTY_TOP) {
-            drawTopBar(disp, st);
+        double trace_y = NAN;
+        drawTopBar(disp, st, &trace_y);
+        bool trace_only = st->mode == MODE_PLOT && st->popup == POPUP_NONE &&
+                          (mask & ~CALC_DIRTY_TOP) == CALC_DIRTY_TRACE;
+        if (trace_only) {
+            // Flush the header separately, avoiding the rectangle spanning
+            // the entire screen width from the header down to the cursor.
+            disp->endFrame();
+            disp->beginFrame();
+        } else if (st->mode == MODE_SYMB) {
+            drawSymbView(disp, st);
+        } else if (st->mode == MODE_TABLE) {
+            drawTableView(disp, st);
         } else {
-            drawTopBar(disp, st);
             drawPlotCanvas(disp, st);
-            drawSoftkeyBar(disp, st);
         }
+        if (st->popup != POPUP_NONE) drawCalcPopup(disp, st);
+        else if (st->mode == MODE_PLOT) drawTraceMarker(disp, st, trace_y, trace_only);
+        if (!trace_only) drawSoftkeyBar(disp, st);
+    }
+    if ((mask & CALC_DIRTY_HIST) && st->toast_until_ms &&
+        (st->popup != POPUP_NONE || st->mode == MODE_SYMB || st->mode == MODE_TABLE)) {
+        // Errors must stay visible above modal forms without closing them.
+        disp->resetClip();
+        disp->draw_round_rect(8, 16, LCD_PIX_W - 16, 13, UI_COL_WHITE, UI_COL_INK);
+        disp->draw_text_centered(11, 19, LCD_PIX_W - 22, 8, UI_COL_WHITE, -1, st->toast_msg);
     }
     disp->endFrame();
 }
@@ -2917,6 +3876,82 @@ static char mapAlphaChar(uint32_t key, bool upper) {
     return ch;
 }
 
+static bool handleSimpleCellInput(CalcState *st, char *buf, size_t cap, uint32_t key) {
+    int alpha = st->alpha;
+    if (buf == NULL || cap < 2U) return false;
+    bool shifted = st->shift != 0;
+    size_t len = strlen(buf);
+
+    if (key == KEY_BACKSPACE) {
+        if (shifted) {
+            buf[0] = '\0';
+            st->shift = 0;
+        } else if (len > 0U) {
+            buf[len - 1U] = '\0';
+        }
+        return true;
+    }
+
+    if (!shifted && alpha != 0) {
+        char ch = mapAlphaChar(key, (alpha == 1));
+        if (ch != 0) {
+            if (len + 1U >= cap) { setToast(st, "Field full"); return true; }
+            buf[len] = ch;
+            buf[len + 1U] = '\0';
+            return true;
+        }
+    }
+
+    const char *ins = NULL;
+    if (shifted) {
+        switch (key) {
+        case KEY_3:      ins = "pi"; break;
+        case KEY_XTPHIN: ins = "e"; break;
+        case KEY_X2:     ins = "sqrt("; break;
+        case KEY_2:      ins = "i"; break;
+        default:         break;
+        }
+        if (ins != NULL) {
+            st->shift = 0;
+        } else {
+            return false;
+        }
+    } else {
+        switch (key) {
+        case KEY_0:              ins = "0"; break;
+        case KEY_1:              ins = "1"; break;
+        case KEY_2:              ins = "2"; break;
+        case KEY_3:              ins = "3"; break;
+        case KEY_4:              ins = "4"; break;
+        case KEY_5:              ins = "5"; break;
+        case KEY_6:              ins = "6"; break;
+        case KEY_7:              ins = "7"; break;
+        case KEY_8:              ins = "8"; break;
+        case KEY_9:              ins = "9"; break;
+        case KEY_DOT:            ins = "."; break;
+        case KEY_NEGATIVE:       ins = "-"; break;
+        case KEY_SUBTRACTION:    ins = "-"; break;
+        case KEY_PLUS:           ins = "+"; break;
+        case KEY_MULTIPLICATION: ins = "*"; break;
+        case KEY_DIVISION:       ins = "/"; break;
+        case KEY_ABC:            ins = "/"; break;
+        case KEY_XY:             ins = "^"; break;
+        case KEY_LEFTBRACKET:    ins = "("; break;
+        case KEY_RIGHTBRACKET:   ins = ")"; break;
+        case KEY_XTPHIN:         ins = "x"; break;
+        default:                 return false;
+        }
+    }
+
+    size_t add = strlen(ins);
+    if (len + add < cap) {
+        memcpy(buf + len, ins, add + 1U);
+    } else {
+        setToast(st, "Field full");
+    }
+    return true;
+}
+
 /* Returns true if key was handled as text/editing input */
 static bool handleEditorKey(CalcState *st, CalcEditor *ed, int vis_chars,
                             uint32_t key, bool allow_auto_ans) {
@@ -2957,7 +3992,7 @@ static bool handleEditorKey(CalcState *st, CalcEditor *ed, int vis_chars,
         char ch = mapAlphaChar(key, (st->alpha == 1));
         if (ch != 0) {
             char tmp[2] = { ch, '\0' };
-            editorInsert(ed, tmp, 0, vis_chars);
+            if (!editorInsert(ed, tmp, 0, vis_chars)) setToast(st, "Editor full");
             return true;
         }
     }
@@ -2967,29 +4002,94 @@ static bool handleEditorKey(CalcState *st, CalcEditor *ed, int vis_chars,
     bool auto_ans = false;
 
     if (shifted) {
+        if (key == KEY_VARS) {
+            openCharsPopup(st);
+            return true;
+        }
+        if (key == KEY_MATH) {
+            st->shift = 0;
+            st->popup = POPUP_CAS;
+            st->popup_sel = 0;
+            st->dirty_mask = CALC_DIRTY_FULL;
+            return true;
+        }
+        if (key == KEY_4 && ed == &st->editor) {
+            openGrid(st, true);
+            return true;
+        }
+        if (key == KEY_7 && ed == &st->editor) {
+            openGrid(st, false);
+            return true;
+        }
+        if (key == KEY_0 && ed == &st->editor) {
+            openHelpPopup(st);
+            return true;
+        }
+        if (key == KEY_LEFTBRACKET) { /* SHIFT+( = Copy */
+            st->shift = 0;
+            if (ed->len > 0) {
+                copyStrSafe(st->clipboard, sizeof(st->clipboard), ed->buf);
+                setToast(st, "Copied editor");
+            } else if (st->hist_count > 0 && !st->hist[st->hist_count - 1].is_error) {
+                const char *res = st->hist[st->hist_count - 1].result;
+                if (strlen(res) >= sizeof(st->clipboard)) {
+                    setToast(st, "Result too long - use ans");
+                } else {
+                    copyStrSafe(st->clipboard, sizeof(st->clipboard), res);
+                    setToast(st, "Copied last result");
+                }
+            } else {
+                setToast(st, "Nothing to copy");
+            }
+            st->dirty_mask |= CALC_DIRTY_TOP;
+            return true;
+        }
+        if (key == KEY_RIGHTBRACKET) { /* SHIFT+) = Paste */
+            st->shift = 0;
+            if (st->clipboard[0] != '\0') {
+                if (!editorInsert(ed, st->clipboard, 0, vis_chars)) setToast(st, "Editor full");
+            } else {
+                setToast(st, "Clipboard empty");
+            }
+            st->dirty_mask |= CALC_DIRTY_TOP;
+            return true;
+        }
+        if (key == KEY_COMMA) { /* SHIFT+, = Mem */
+            st->shift = 0;
+            uint32_t used_kb = getHeapAllocateSize() / 1024U;
+            uint32_t tot_kb = (uint32_t)(getTotalHeapCapacity() / 1024U);
+            uint32_t free_kb = (tot_kb > used_kb) ? (tot_kb - used_kb) : 0U;
+            snprintf(st->scratch, sizeof(st->scratch), "RAM free: %lu/%lu KB",
+                     (unsigned long)free_kb, (unsigned long)tot_kb);
+            setToast(st, st->scratch);
+            st->dirty_mask |= CALC_DIRTY_TOP;
+            return true;
+        }
+
         switch (key) {
-        case KEY_X2:             ins = "sqrt()"; back = 1; break;
-        case KEY_XY:             ins = "^(1/)";  back = 1; break;
-        case KEY_SIN:            ins = "asin()"; back = 1; break;
-        case KEY_COS:            ins = "acos()"; back = 1; break;
-        case KEY_TAN:            ins = "atan()"; back = 1; break;
-        case KEY_LN:             ins = "exp()";  back = 1; break;
-        case KEY_LOG:            ins = "10^()";  back = 1; break;
-        case KEY_XTPHIN:         ins = "e";      break;
-        case KEY_NEGATIVE:       ins = "|";      break;
-        case KEY_DOT:            ins = "=";      break;
-        case KEY_MULTIPLICATION: ins = "!";      break;
-        case KEY_DIVISION:       ins = "^(-1)";  break;
-        case KEY_2:              ins = "i";      break;
-        case KEY_3:              ins = "pi";     break;
-        case KEY_5:              ins = "[";      break;
-        case KEY_6:              ins = "]";      break;
-        case KEY_8:              ins = "{";      break;
-        case KEY_9:              ins = "}";      break;
-        case KEY_LEFTBRACKET:    ins = "<";      break;
-        case KEY_RIGHTBRACKET:   ins = ">";      break;
-        case KEY_COMMA:          ins = ";";      break;
-        case KEY_ENTER:          ins = "ans";    break;
+        case KEY_X2:             ins = "sqrt()";      back = 1; break;
+        case KEY_XY:             ins = "^(1/)";       back = 1; break;
+        case KEY_SIN:            ins = "asin()";      back = 1; break;
+        case KEY_COS:            ins = "acos()";      back = 1; break;
+        case KEY_TAN:            ins = "atan()";      back = 1; break;
+        case KEY_LN:             ins = "exp()";       back = 1; break;
+        case KEY_LOG:            ins = "10^()";       back = 1; break;
+        case KEY_XTPHIN:         ins = "e";           break;
+        case KEY_ABC:            ins = "*pi/180";     break;
+        case KEY_NEGATIVE:       ins = "abs()";       back = 1; break;
+        case KEY_DOT:            ins = "=";           break;
+        case KEY_PLUS:           ins = "sum(,k,1,n)"; back = 7; break;
+        case KEY_SUBTRACTION:    ins = "|_";          break;
+        case KEY_MULTIPLICATION: ins = "!";           break;
+        case KEY_DIVISION:       ins = "^(-1)";       break;
+        case KEY_1:              ins = ":=";          break;
+        case KEY_2:              ins = "i";           break;
+        case KEY_3:              ins = "pi";          break;
+        case KEY_5:              ins = "[";           break;
+        case KEY_6:              ins = "]";           break;
+        case KEY_8:              ins = "{";           break;
+        case KEY_9:              ins = "}";           break;
+        case KEY_ENTER:          ins = "ans";         break;
         default:                 break;
         }
         if (ins != NULL) {
@@ -2998,6 +4098,11 @@ static bool handleEditorKey(CalcState *st, CalcEditor *ed, int vis_chars,
             return true;
         }
         return false;
+    }
+
+    if (key == KEY_ABC && ed == &st->editor && ed->len == 0 && allow_auto_ans) {
+        handleToggleSD(st);
+        return true;
     }
 
     switch (key) {
@@ -3049,16 +4154,24 @@ static void applyTemplatePopup(CalcState *st, int idx) {
     int count = (st->popup == POPUP_CAS) ? CAS_TEMPLATE_COUNT : FUNC_TEMPLATE_COUNT;
     if (idx < 0 || idx >= count) return;
 
-    st->popup = POPUP_NONE;
+    int vis_chars = CALC_ED_VIS_CHARS;
+    CalcEditor *ed = activeEditor(st, &vis_chars);
+    closePopup(st);
     st->hist_focus = -1;
-    if (!editorInsert(&st->editor, items[idx].text, items[idx].cursor_back, CALC_ED_VIS_CHARS))
+    if (!editorInsert(ed, items[idx].text, items[idx].cursor_back, vis_chars))
         setToast(st, "Editor full");
     resetCursorBlink(st);
     st->dirty_mask = CALC_DIRTY_FULL;
 }
 
 static void applyMenuAction(CalcState *st, int idx) {
-    st->popup = POPUP_NONE;
+    if ((idx == 7 || idx == 8) && st->popup != POPUP_CONFIRM) {
+        st->popup = POPUP_CONFIRM;
+        st->popup_sel = idx;
+        st->dirty_mask = CALC_DIRTY_FULL;
+        return;
+    }
+    closePopup(st);
     switch (idx) {
     case 0: /* CAS Catalog */
         openCatalogPopup(st);
@@ -3066,23 +4179,22 @@ static void applyMenuAction(CalcState *st, int idx) {
     case 1: /* Variables (VARS) */
         openVarsPopup(st);
         return;
-    case 2: /* 2D Math View */
+    case 2: /* Matrix Editor */
+        openGrid(st, true);
+        return;
+    case 3: /* List Editor */
+        openGrid(st, false);
+        return;
+    case 4: /* Plot f1..f4 (SYMB) */
+        enterSymbMode(st);
+        return;
+    case 5: /* 2D Math View */
         openPrettyPopup(st, (st->hist_focus >= 0) ? st->hist_focus : (st->hist_count - 1));
         return;
-    case 3: /* Toggle Inline 2D Display */
-        st->pretty_mode = !st->pretty_mode;
-        config_set_calc_pretty(st->pretty_mode);
-        setToast(st, st->pretty_mode ? "2D Display: ON" : "2D Display: OFF");
-        break;
-    case 4: /* Plot f1/f2... */
-        enterPlotMode(st);
+    case 6: /* Modes */
+        openModesPopup(st);
         return;
-    case 5: /* Insert ans */
-        st->hist_focus = -1;
-        editorInsert(&st->editor, "ans", 0, CALC_ED_VIS_CHARS);
-        resetCursorBlink(st);
-        break;
-    case 6: /* Clear History */
+    case 7: /* Clear History */
         st->hist_count = 0;
         st->hist_focus = -1;
         st->hist_scroll = 0;
@@ -3090,18 +4202,13 @@ static void applyMenuAction(CalcState *st, int idx) {
         st->history_dirty = true;
         setToast(st, "History cleared");
         break;
-    case 7: /* Restart CAS */
+    case 8: /* Restart CAS */
         if (st->engine.isBusy()) {
-            st->engine.abortCurrent();
-            setToast(st, "Cancelling busy job...");
+            setToast(st, "Wait for CAS");
         } else if (st->engine.beginReset()) {
             st->reset_pending = true;
             setToast(st, "Resetting CAS...");
-        }
-        break;
-    case 8: /* Exit to Apps */
-        st->exit_code = CALC_EXIT_HOME;
-        st->running = false;
+        } else setToast(st, "CAS not ready");
         break;
     default:
         break;
@@ -3125,17 +4232,366 @@ static int keyToDigitIndex(uint32_t key) {
     }
 }
 
-static void handlePopupKey(CalcState *st, uint32_t key) {
+static void useGrid(CalcState *st, uint32_t key) {
+    GridEditor &ed = st->grid;
+    const CalcGrid &g = ed.data;
+    const char *op = g.matrix ? kMatOpPrefix[ed.op] : kListOpPrefix[ed.op];
+    char name[3], expr[24];
+    g.name(name);
+    snprintf(expr, sizeof(expr), "%s%s%s", op, name, *op ? ")" : "");
+    if (key == KEY_F4 && st->editor.len + strlen(expr) >= sizeof(st->editor.buf)) {
+        setToast(st, "Editor full");
+        return;
+    }
+    if (ed.editing && (ed.dirty || !g.sizes[g.slot])) {
+        ed.after_save = key;
+        requestGrid(st, GRID_SAVE);
+        return;
+    }
+    if (!g.sizes[g.slot]) { setToast(st, "Empty slot"); return; }
+    if (key == KEY_F4) {
+        if (!editorInsert(&st->editor, expr, 0, CALC_ED_VIS_CHARS)) {
+            setToast(st, "Editor full");
+            return;
+        }
+    } else if (!startEval(st, expr, st->approx_mode)) return;
+    closePopup(st);
+    st->hist_focus = -1;
+    resetCursorBlink(st);
+}
+
+static bool finishGrid(CalcState *st) {
+    GridEditor &ed = st->grid;
+    CalcGrid &g = ed.data;
+    ed.pending = false;
+    st->dirty_mask = CALC_DIRTY_FULL;
+    refreshIndicators(st, false);
+    if (g.error != GRID_OK) {
+        if (g.cmd == GRID_INDEX) closePopup(st);
+        setToast(st, g.error == GRID_IO ? "Save failed - check storage" :
+                     g.error == GRID_CANCELLED ? "Cancelled" :
+                     g.error == GRID_BAD_SHAPE ? "Cannot edit - use VARS" :
+                     g.error == GRID_TOO_LONG ? "Cell result too large" : "Check cell values");
+        return false;
+    }
+    st->toast_until_ms = 0;
+    if (g.cmd == GRID_READ) {
+        ed.editing = true;
+        ed.r = ed.c = ed.scroll = 0;
+    }
+    if (g.cmd != GRID_SAVE && g.cmd != GRID_CLEAR) return false;
+    ed.dirty = ed.editing = false;
+    if (g.cmd == GRID_SAVE && ed.after_save) useGrid(st, ed.after_save);
+    return true;
+}
+
+static void gridKey(CalcState *st, uint32_t key) {
+    GridEditor &ed = st->grid;
+    CalcGrid &g = ed.data;
+    if (ed.pending) return;
+    st->dirty_mask = CALC_DIRTY_FULL;
+    st->toast_until_ms = 0;
+    if (ed.confirm) {
+        if (key == KEY_F6) ed.confirm = false;
+        if (key == KEY_F5 || key == KEY_ENTER) {
+            ed.confirm = false;
+            if (ed.editing) ed.dirty = ed.editing = false;
+            else requestGrid(st, GRID_CLEAR);
+        }
+        return;
+    }
     if (key == KEY_F6) {
-        st->popup = POPUP_NONE;
-        st->dirty_mask = CALC_DIRTY_FULL;
+        if (!ed.editing) closePopup(st);
+        else if (ed.dirty) ed.confirm = true;
+        else ed.editing = false;
+        return;
+    }
+    if (key == KEY_F3) {
+        ed.op = (ed.op + 1) % (g.matrix ? MAT_OP_COUNT : LIST_OP_COUNT);
+        return;
+    }
+    if (key == KEY_F4 || (key == KEY_F5 && (!ed.editing || st->shift))) {
+        useGrid(st, key);
+        return;
+    }
+    if (!ed.editing) {
+        int digit = keyToDigitIndex(key);
+        bool direct = digit >= 0 && digit < 9;
+        if (direct) g.slot = digit;
+        if (key == KEY_LEFT) g.slot = (g.slot+8)%9;
+        if (key == KEY_RIGHT) g.slot = (g.slot+1)%9;
+        if (key == KEY_UP) g.slot = (g.slot+6)%9;
+        if (key == KEY_DOWN) g.slot = (g.slot+3)%9;
+        st->last_slot[g.matrix] = g.slot;
+        if (key == KEY_F2 || key == KEY_BACKSPACE) {
+            if (g.sizes[g.slot]) ed.confirm = true;
+            else setToast(st, "Empty slot");
+        } else if (direct || key == KEY_ENTER || key == KEY_F1) {
+            if (g.sizes[g.slot] == 255) setToast(st, "Cannot edit - use VARS");
+            else if (g.sizes[g.slot]) requestGrid(st, GRID_READ);
+            else {
+                memset(g.cells, 0, sizeof(g.cells));
+                g.rows = g.cols = g.matrix ? 2 : 1;
+                ed.editing = true;
+                ed.r = ed.c = ed.scroll = 0;
+            }
+        }
+        return;
+    }
+    if (key == KEY_F5) {
+        ed.after_save = 0;
+        if (ed.dirty || !g.sizes[g.slot]) requestGrid(st, GRID_SAVE);
+        else ed.editing = false;
+        return;
+    }
+    if (g.matrix && (key == KEY_F1 || key == KEY_F2)) {
+        uint8_t &n = key == KEY_F1 ? g.rows : g.cols;
+        if (st->shift ? n == 1 : n == 5) {
+            setToast(st, st->shift ? "Minimum 1" : "Max 5 - SHIFT to shrink");
+            return;
+        }
+        n += st->shift ? -1 : 1;
+        if (ed.r >= g.rows) ed.r = g.rows - 1;
+        if (ed.c >= g.cols) ed.c = g.cols - 1;
+        ed.dirty = true;
+    } else if (!g.matrix && (key == KEY_F1 || (key == KEY_ENTER && ed.r == g.rows-1))) {
+        if (g.rows == 24) { setToast(st, "Max 24 items"); return; }
+        g.cells[g.rows][0] = 0;
+        ed.r = g.rows++;
+    } else if (!g.matrix && key == KEY_F2) {
+        if (g.rows > 1) {
+            --g.rows;
+            memmove(g.cells[ed.r], g.cells[ed.r+1], (g.rows-ed.r)*sizeof(g.cells[0]));
+            if (ed.r == g.rows) --ed.r;
+            if (ed.scroll && ed.scroll+5 > g.rows) --ed.scroll;
+        } else g.cells[0][0] = 0;
+        ed.dirty = true;
+    } else if (key == KEY_ENTER) {
+        if (++ed.c >= g.cols) { ed.c = 0; ed.r = (ed.r+1)%g.rows; }
+    } else if (key == KEY_RIGHT) ed.c = (ed.c+1)%g.cols;
+    else if (key == KEY_LEFT) ed.c = (ed.c+g.cols-1)%g.cols;
+    else if (key == KEY_UP) ed.r = (ed.r+g.rows-1)%g.rows;
+    else if (key == KEY_DOWN) ed.r = (ed.r+1)%g.rows;
+    else {
+        char *cell = g.cell(ed.r, ed.c);
+        size_t before = strlen(cell);
+        if (handleSimpleCellInput(st, cell, sizeof(g.cells[0]), key) && strlen(cell) != before)
+            ed.dirty = true;
+    }
+    if (ed.r < ed.scroll) ed.scroll = ed.r;
+    if (ed.r >= ed.scroll+5) ed.scroll = ed.r-4;
+}
+
+static void handlePopupKey(CalcState *st, uint32_t key) {
+    if (gridPopup(st->popup)) {
+        gridKey(st, key);
+        return;
+    }
+    if (key == KEY_F6) {
+        closePopup(st);
+        return;
+    }
+
+    if (st->popup == POPUP_CONFIRM) {
+        if (key == KEY_ENTER || key == KEY_F5) applyMenuAction(st, st->popup_sel);
+        return;
+    }
+
+    if (st->popup == POPUP_CHARS) {
+        const int cols = 6;
+        if (key == KEY_LEFT) {
+            st->popup_sel = (st->popup_sel + CHARS_COUNT - 1) % CHARS_COUNT;
+            st->dirty_mask = CALC_DIRTY_FULL;
+        } else if (key == KEY_RIGHT) {
+            st->popup_sel = (st->popup_sel + 1) % CHARS_COUNT;
+            st->dirty_mask = CALC_DIRTY_FULL;
+        } else if (key == KEY_UP) {
+            st->popup_sel = (st->popup_sel + CHARS_COUNT - cols) % CHARS_COUNT;
+            st->dirty_mask = CALC_DIRTY_FULL;
+        } else if (key == KEY_DOWN) {
+            st->popup_sel = (st->popup_sel + cols) % CHARS_COUNT;
+            st->dirty_mask = CALC_DIRTY_FULL;
+        } else if (key == KEY_ENTER || key == KEY_F5) {
+            const char *tok = kCharsItems[st->popup_sel % CHARS_COUNT].token;
+            int vis_chars = CALC_ED_VIS_CHARS;
+            CalcEditor *ed = activeEditor(st, &vis_chars);
+            closePopup(st);
+            st->hist_focus = -1;
+            if (!editorInsert(ed, tok, 0, vis_chars)) setToast(st, "Editor full");
+            resetCursorBlink(st);
+        }
+        return;
+    }
+
+    if (st->popup == POPUP_PLOT_SETUP) {
+        if (key == KEY_UP) {
+            st->form_sel = (st->form_sel + 3) % 4;
+            st->dirty_mask = CALC_DIRTY_FULL;
+        } else if (key == KEY_DOWN) {
+            st->form_sel = (st->form_sel + 1) % 4;
+            st->dirty_mask = CALC_DIRTY_FULL;
+        } else if (key == KEY_F1) { /* Std [-10,10] */
+            copyStrSafe(st->form_buf[0], sizeof(st->form_buf[0]), "-10");
+            copyStrSafe(st->form_buf[1], sizeof(st->form_buf[1]), "10");
+            copyStrSafe(st->form_buf[2], sizeof(st->form_buf[2]), "-10");
+            copyStrSafe(st->form_buf[3], sizeof(st->form_buf[3]), "10");
+            st->dirty_mask = CALC_DIRTY_FULL;
+        } else if (key == KEY_F2) { /* Trig [-2*pi, 2*pi] */
+            copyStrSafe(st->form_buf[0], sizeof(st->form_buf[0]), "-2*pi");
+            copyStrSafe(st->form_buf[1], sizeof(st->form_buf[1]), "2*pi");
+            copyStrSafe(st->form_buf[2], sizeof(st->form_buf[2]), "-2");
+            copyStrSafe(st->form_buf[3], sizeof(st->form_buf[3]), "2");
+            st->dirty_mask = CALC_DIRTY_FULL;
+        } else if (key == KEY_F3) { /* 1:1 from Xmin..Xmax */
+            double x0 = PLOT_DEFAULT_XMIN, x1 = PLOT_DEFAULT_XMAX;
+            if (calcEvalSimpleNumeric(st->form_buf[0], st->deg_mode, &x0) &&
+                calcEvalSimpleNumeric(st->form_buf[1], st->deg_mode, &x1) && x1 > x0) {
+                double hy = 0.5 * (x1 - x0) * PLOT_PIXEL_ASPECT;
+                formatSetupValue(-hy, st->form_buf[2], sizeof(st->form_buf[2]));
+                formatSetupValue(hy, st->form_buf[3], sizeof(st->form_buf[3]));
+            }
+            st->dirty_mask = CALC_DIRTY_FULL;
+        } else if (key == KEY_F4) {
+            st->form_buf[st->form_sel][0] = '\0';
+            st->dirty_mask = CALC_DIRTY_FULL;
+        } else if (key == KEY_ENTER || key == KEY_F5) {
+            double v[4];
+            bool ok = true;
+            for (int i = 0; i < 4; i++) {
+                if (!calcEvalSimpleNumeric(st->form_buf[i], st->deg_mode, &v[i])) ok = false;
+            }
+            if (!ok || !usableAxis(v[0], v[1]) || !usableAxis(v[2], v[3])) {
+                setToast(st, "Invalid window range");
+                return;
+            }
+            st->plot_x_min = v[0];
+            st->plot_x_max = v[1];
+            st->plot_y_min = v[2];
+            st->plot_y_max = v[3];
+            st->plot_y_fitted = true;
+            st->plot_autocenter_pending = false;
+            st->trace_px = PLOT_W / 2;
+            st->trace_exact_x = NAN;
+            closePopup(st);
+            if (!requirePlotSlot(st)) return;
+            st->mode = MODE_PLOT;
+            resamplePlot(st, false);
+        } else if (handleSimpleCellInput(st, st->form_buf[st->form_sel], sizeof(st->form_buf[0]),
+                                         key)) {
+            st->dirty_mask = CALC_DIRTY_FULL;
+        }
+        return;
+    }
+
+    if (st->popup == POPUP_NUM_SETUP) {
+        if (key == KEY_UP || key == KEY_DOWN) {
+            st->form_sel = 1 - st->form_sel;
+            st->dirty_mask = CALC_DIRTY_FULL;
+        } else if (key == KEY_F1) {
+            st->form_buf[st->form_sel][0] = '\0';
+            st->dirty_mask = CALC_DIRTY_FULL;
+        } else if (key == KEY_ENTER || key == KEY_F5) {
+            double x0 = 0.0, dx = 0.0;
+            if (!calcEvalSimpleNumeric(st->form_buf[0], st->deg_mode, &x0) ||
+                !calcEvalSimpleNumeric(st->form_buf[1], st->deg_mode, &dx) || !usableTable(x0, dx)) {
+                setToast(st, "Invalid table setup");
+                return;
+            }
+            st->table_x0 = x0;
+            st->table_custom_step = dx;
+            enterTableMode(st);
+        } else if (handleSimpleCellInput(st, st->form_buf[st->form_sel], sizeof(st->form_buf[0]),
+                                         key)) {
+            st->dirty_mask = CALC_DIRTY_FULL;
+        }
+        return;
+    }
+
+    if (st->popup == POPUP_JUMP_X) {
+        if (key == KEY_F1) {
+            st->form_buf[0][0] = '\0';
+            st->dirty_mask = CALC_DIRTY_FULL;
+        } else if (key == KEY_ENTER || key == KEY_F5) {
+            double tx = 0.0;
+            if (!calcEvalSimpleNumeric(st->form_buf[0], st->deg_mode, &tx)) {
+                setToast(st, "Invalid x value");
+                return;
+            }
+            double hx = 0.5 * (st->plot_x_max - st->plot_x_min);
+            if (!usableAxis(tx - hx, tx + hx)) { setToast(st, "X out of range"); return; }
+            closePopup(st);
+            if (tx < st->plot_x_min || tx > st->plot_x_max) {
+                st->plot_x_min = tx - hx;
+                st->plot_x_max = tx + hx;
+                resamplePlot(st, false);
+            }
+            plotJumpTraceToX(st, tx);
+            st->dirty_mask = CALC_DIRTY_FULL;
+        } else if (handleSimpleCellInput(st, st->form_buf[0], sizeof(st->form_buf[0]),
+                                         key)) {
+            st->dirty_mask = CALC_DIRTY_FULL;
+        }
+        return;
+    }
+
+    if (st->popup == POPUP_MODES) {
+        if (key == KEY_UP) {
+            st->popup_sel = (st->popup_sel + 4) % 5;
+            st->dirty_mask = CALC_DIRTY_FULL;
+        } else if (key == KEY_DOWN) {
+            st->popup_sel = (st->popup_sel + 1) % 5;
+            st->dirty_mask = CALC_DIRTY_FULL;
+        } else if (key == KEY_ENTER || key == KEY_F5 || key == KEY_LEFT || key == KEY_RIGHT) {
+            switch (st->popup_sel) {
+            case 0:
+                st->deg_mode = !st->deg_mode;
+                config_set_calc_deg(st->deg_mode);
+                if (st->mode == MODE_TABLE || st->mode == MODE_PLOT) resamplePlot(st, false);
+                break;
+            case 1:
+                st->approx_mode = !st->approx_mode;
+                config_set_calc_approx(st->approx_mode);
+                break;
+            case 2:
+                st->pretty_mode = !st->pretty_mode;
+                config_set_calc_pretty(st->pretty_mode);
+                break;
+            case 3:
+                config_set_language((config_get_language() == UI_LANG_CN) ? UI_LANG_EN : UI_LANG_CN);
+                break;
+            case 4: {
+                int c = config_get_contrast();
+                if (key == KEY_LEFT) c -= 5;
+                else if (key == KEY_RIGHT) c += 5;
+                else c = (c >= 100) ? 40 : (c + 10);
+                if (c < 20) c = 20;
+                if (c > 110) c = 110;
+                config_set_contrast(c);
+                ll_disp_set_contrast((uint32_t)c);
+                break;
+            }
+            default:
+                break;
+            }
+            st->dirty_mask = CALC_DIRTY_FULL;
+        }
+        return;
+    }
+
+    if (st->popup == POPUP_HELP) {
+        if (key == KEY_LEFT || key == KEY_RIGHT || key == KEY_F1) {
+            st->help_page ^= 1;
+            st->dirty_mask = CALC_DIRTY_FULL;
+        } else if (key == KEY_ENTER) {
+            closePopup(st);
+        }
         return;
     }
 
     if (st->popup == POPUP_PLOT_CALC) {
         int d = keyToDigitIndex(key);
         if (d >= 0 && d < PLOT_CALC_COUNT) {
-            st->popup = POPUP_NONE;
+            closePopup(st);
             runPlotAnalysis(st, d);
             return;
         }
@@ -3147,7 +4603,7 @@ static void handlePopupKey(CalcState *st, uint32_t key) {
             st->dirty_mask = CALC_DIRTY_FULL;
         } else if (key == KEY_ENTER || key == KEY_F5) {
             int sel = st->popup_sel;
-            st->popup = POPUP_NONE;
+            closePopup(st);
             runPlotAnalysis(st, sel);
         }
         return;
@@ -3155,7 +4611,7 @@ static void handlePopupKey(CalcState *st, uint32_t key) {
 
     if (st->popup == POPUP_PRETTY) {
         const int vw = 236;
-        const int vh = (st->pretty_view_mode == 0) ? 44 : 73;
+        const int vh = (st->pretty_last_res_h > 0) ? st->pretty_last_res_h : 44;
         int max_px = (st->pretty_bounds.width > vw) ? (st->pretty_bounds.width - vw + 8) : 0;
         int max_py = (st->pretty_bounds.height > vh) ? (st->pretty_bounds.height - vh + 8) : 0;
         if (key == KEY_LEFT) {
@@ -3198,10 +4654,9 @@ static void handlePopupKey(CalcState *st, uint32_t key) {
                 !st->hist[st->pretty_hist_idx].is_error) {
                 if (!insertEditorResult(st, st->hist[st->pretty_hist_idx].result)) return;
             }
-            st->popup = POPUP_NONE;
+            closePopup(st);
             st->hist_focus = -1;
             resetCursorBlink(st);
-            st->dirty_mask = CALC_DIRTY_FULL;
         } else if (key == KEY_F3) {
             if (st->pretty_hist_idx >= 0 && st->pretty_hist_idx < st->hist_count) {
                 st->hist_focus = st->pretty_hist_idx;
@@ -3212,14 +4667,14 @@ static void handlePopupKey(CalcState *st, uint32_t key) {
     }
 
     if (st->popup == POPUP_VARS) {
+        if (st->vars_pending || st->purge_pending) return;
         const int vis = 5;
         if ((key == KEY_ENTER || key == KEY_F1 || key == KEY_BACKSPACE || key == KEY_F4) &&
             st->popup_sel >= 0 && st->popup_sel < st->vars_list.count &&
             st->vars_list.items[st->popup_sel].truncated_name) {
             // A displayed prefix can name a different, shorter CAS variable.
-            st->popup = POPUP_NONE;
+            closePopup(st);
             setToast(st, "Name too long for VARS");
-            st->dirty_mask = CALC_DIRTY_FULL;
             return;
         }
         if (key == KEY_UP && st->vars_list.count > 0) {
@@ -3232,12 +4687,13 @@ static void handlePopupKey(CalcState *st, uint32_t key) {
             st->dirty_mask |= CALC_DIRTY_HIST;
         } else if ((key == KEY_ENTER || key == KEY_F1) &&
                    st->vars_list.count > 0 && st->popup_sel < st->vars_list.count) {
-            if (!editorInsert(&st->editor, st->vars_list.items[st->popup_sel].name, 0, CALC_ED_VIS_CHARS))
+            int vis_chars = CALC_ED_VIS_CHARS;
+            CalcEditor *ed = activeEditor(st, &vis_chars);
+            if (!editorInsert(ed, st->vars_list.items[st->popup_sel].name, 0, vis_chars))
                 setToast(st, "Editor full");
-            st->popup = POPUP_NONE;
+            closePopup(st);
             st->hist_focus = -1;
             resetCursorBlink(st);
-            st->dirty_mask = CALC_DIRTY_FULL;
         } else if ((key == KEY_BACKSPACE || key == KEY_F4) &&
                    st->vars_list.count > 0 && st->popup_sel < st->vars_list.count &&
                    !st->engine.isBusy()) {
@@ -3285,14 +4741,15 @@ static void handlePopupKey(CalcState *st, uint32_t key) {
         if ((key == KEY_ENTER || key == KEY_F5) &&
             st->cat_match_count > 0 && st->popup_sel < st->cat_match_count) {
             const CalcCatalogEntry *e = calcCatalogGet((int)st->cat_matches[st->popup_sel]);
-            st->popup = POPUP_NONE;
+            int vis_chars = CALC_ED_VIS_CHARS;
+            CalcEditor *ed = activeEditor(st, &vis_chars);
+            closePopup(st);
             st->hist_focus = -1;
             if (e != NULL) {
-                if (!editorInsert(&st->editor, e->tmpl, e->cursor_back, CALC_ED_VIS_CHARS))
+                if (!editorInsert(ed, e->tmpl, e->cursor_back, vis_chars))
                     setToast(st, "Editor full");
             }
             resetCursorBlink(st);
-            st->dirty_mask = CALC_DIRTY_FULL;
             return;
         }
         if (key == KEY_BACKSPACE) {
@@ -3322,6 +4779,10 @@ static void handlePopupKey(CalcState *st, uint32_t key) {
     }
     if (key == KEY_F2) {
         openCatalogPopup(st);
+        return;
+    }
+    if (key == KEY_F5 && st->plot_editing_fx) {
+        applyTemplatePopup(st, st->popup_sel);
         return;
     }
     if (key == KEY_F5) {
@@ -3377,8 +4838,201 @@ static void handlePopupKey(CalcState *st, uint32_t key) {
  * Plot Mode Key Handling
  * ============================================================================ */
 
+static void switchSymbToPlot(CalcState *st) {
+    closePopup(st);
+    st->shift = 0;
+    st->alpha = 0;
+    st->plot_editing_fx = false;
+    st->mode = MODE_PLOT;
+    st->plot_trace_mode = true;
+    st->plot_trace_branch = 0;
+    if (requirePlotSlot(st)) resamplePlot(st, false);
+}
+
+static void handleSymbKey(CalcState *st, uint32_t key) {
+    if (st->popup != POPUP_NONE) {
+        handlePopupKey(st, key);
+        return;
+    }
+
+    if (st->plot_editing_fx) {
+        if (key == KEY_F6) {
+            st->plot_editing_fx = false;
+            st->dirty_mask = CALC_DIRTY_FULL;
+            return;
+        }
+        if (key == KEY_F1) {
+            editorClear(&st->plot_edit);
+            resetCursorBlink(st);
+            st->dirty_mask = CALC_DIRTY_FULL;
+            return;
+        }
+        if (key == KEY_F2) {
+            st->shift = 0;
+            st->popup = POPUP_FUNC;
+            st->popup_sel = 0;
+            st->dirty_mask = CALC_DIRTY_FULL;
+            return;
+        }
+        if (key == KEY_F3) {
+            if (!editorInsert(&st->plot_edit, "y", 0, 36)) setToast(st, "Editor full");
+            resetCursorBlink(st);
+            st->dirty_mask = CALC_DIRTY_FULL;
+            return;
+        }
+        if (key == KEY_F4) {
+            if (!editorInsert(&st->plot_edit, "=", 0, 36)) setToast(st, "Editor full");
+            resetCursorBlink(st);
+            st->dirty_mask = CALC_DIRTY_FULL;
+            return;
+        }
+        if (st->alpha == 0 && st->shift == 0) {
+            if (key == KEY_MATH) {
+                openCatalogPopup(st);
+                return;
+            }
+            if (key == KEY_VARS) {
+                openVarsPopup(st);
+                return;
+            }
+        }
+        if ((key == KEY_ENTER && st->shift == 0) || key == KEY_F5) {
+            int slot = st->plot_edit_slot;
+            const char *s = st->plot_edit.buf;
+            while (*s == ' ') s++;
+            st->plot_editing_fx = false;
+            if (strcmp(st->plot_expr[slot], s) != 0 || (*s != '\0' && !st->plot_enabled[slot])) {
+                copyStrSafe(st->plot_expr[slot], sizeof(st->plot_expr[slot]), s);
+                bool non_empty = (*s != '\0');
+                st->plot_enabled[slot] = non_empty;
+                invalidatePlotSlot(st, slot);
+                if (non_empty) {
+                    st->plot_trace_fn = slot;
+                    queuePlotCompile(st, slot, false);
+                    startQueuedPlotCompile(st);
+                } else {
+                    st->plot_compile_queue &= (uint8_t)~(1U << slot);
+                    if (!plotSlotEnabled(st, st->plot_trace_fn)) {
+                        st->plot_trace_fn = firstActivePlotSlot(st);
+                    }
+                }
+            }
+            st->dirty_mask = CALC_DIRTY_FULL;
+            return;
+        }
+        if (handleEditorKey(st, &st->plot_edit, 36, key, false)) {
+            resetCursorBlink(st);
+            st->dirty_mask = CALC_DIRTY_FULL;
+        } else if (st->shift != 0) {
+            st->shift = 0;
+            st->dirty_mask |= CALC_DIRTY_TOP;
+        }
+        return;
+    }
+
+    bool shifted = (st->shift != 0);
+    if (shifted) st->shift = 0;
+
+    if (shifted) {
+        if (key == KEY_PLOT) { openPlotSetupPopup(st); return; }
+        if (key == KEY_NUM)  { openNumSetupPopup(st); return; }
+        if (key == KEY_SYMB) { openModesPopup(st); return; }
+    }
+
+    switch (key) {
+    case KEY_UP:
+        st->symb_sel = (st->symb_sel + CALC_PLOT_SLOTS - 1) % CALC_PLOT_SLOTS;
+        st->dirty_mask = CALC_DIRTY_FULL;
+        return;
+    case KEY_DOWN:
+        st->symb_sel = (st->symb_sel + 1) % CALC_PLOT_SLOTS;
+        st->dirty_mask = CALC_DIRTY_FULL;
+        return;
+    case KEY_F1:
+    case KEY_ENTER:
+        st->plot_edit_slot = st->symb_sel;
+        editorSetText(&st->plot_edit, st->plot_expr[st->symb_sel], 36);
+        st->plot_editing_fx = true;
+        resetCursorBlink(st);
+        st->dirty_mask = CALC_DIRTY_FULL;
+        return;
+    case KEY_F2: {
+        int s = st->symb_sel;
+        if (st->plot_expr[s][0] != '\0') {
+            st->plot_enabled[s] = !st->plot_enabled[s];
+            if (st->plot_enabled[s] && !plotSamplesMatchView(st, s)) {
+                queuePlotCompile(st, s, false);
+                startQueuedPlotCompile(st);
+            } else if (!st->plot_enabled[s]) {
+                st->plot_compile_queue &= (uint8_t)~(1U << s);
+                if (st->plot_trace_fn == s) st->plot_trace_fn = firstActivePlotSlot(st);
+            }
+            st->dirty_mask = CALC_DIRTY_FULL;
+        }
+        return;
+    }
+    case KEY_F3:
+    case KEY_BACKSPACE: {
+        int s = st->symb_sel;
+        st->plot_expr[s][0] = '\0';
+        st->plot_enabled[s] = false;
+        st->plot_compile_queue &= (uint8_t)~(1U << s);
+        invalidatePlotSlot(st, s);
+        if (st->plot_trace_fn == s) st->plot_trace_fn = firstActivePlotSlot(st);
+        st->dirty_mask = CALC_DIRTY_FULL;
+        return;
+    }
+    case KEY_F4:
+        openPlotSetupPopup(st);
+        return;
+    case KEY_F5:
+    case KEY_PLOT:
+        switchSymbToPlot(st);
+        return;
+    case KEY_NUM:
+        enterTableMode(st);
+        return;
+    case KEY_F6:
+        st->mode = MODE_CALC;
+        resetCursorBlink(st);
+        st->dirty_mask = CALC_DIRTY_FULL;
+        return;
+    default:
+        /* Direct typing starts inline editing of the selected slot */
+        st->plot_edit_slot = st->symb_sel;
+        editorClear(&st->plot_edit);
+        if (shifted) st->shift = 1;
+        if (handleEditorKey(st, &st->plot_edit, 36, key, false)) {
+            st->plot_editing_fx = true;
+            resetCursorBlink(st);
+            st->dirty_mask = CALC_DIRTY_FULL;
+        } else {
+            st->shift = 0;
+            st->dirty_mask |= CALC_DIRTY_TOP;
+        }
+        return;
+    }
+}
+
 static void handleTableKey(CalcState *st, uint32_t key) {
-    double step = kTableSteps[st->table_step_idx % TABLE_STEP_COUNT];
+    if (st->popup != POPUP_NONE) {
+        handlePopupKey(st, key);
+        return;
+    }
+
+    bool shifted = (st->shift != 0);
+    if (shifted) {
+        st->shift = 0;
+        if (key == KEY_NUM)  { openNumSetupPopup(st); return; }
+        if (key == KEY_PLOT) { openPlotSetupPopup(st); return; }
+        if (key == KEY_SYMB) { openModesPopup(st); return; }
+        st->dirty_mask |= CALC_DIRTY_TOP;
+    }
+
+    double step = (st->table_custom_step > 0.0)
+                      ? st->table_custom_step
+                      : kTableSteps[st->table_step_idx % TABLE_STEP_COUNT];
+    double prev_x = st->table_x0;
     switch (key) {
     case KEY_UP:
         st->table_x0 -= step;
@@ -3401,105 +5055,75 @@ static void handleTableKey(CalcState *st, uint32_t key) {
         st->dirty_mask = CALC_DIRTY_FULL;
         break;
     case KEY_LEFT:
+        st->table_custom_step = 0.0;
         st->table_step_idx = (st->table_step_idx + TABLE_STEP_COUNT - 1) % TABLE_STEP_COUNT;
         st->dirty_mask = CALC_DIRTY_FULL;
         break;
     case KEY_RIGHT:
     case KEY_F4:
+        st->table_custom_step = 0.0;
         st->table_step_idx = (st->table_step_idx + 1) % TABLE_STEP_COUNT;
         st->dirty_mask = CALC_DIRTY_FULL;
         break;
-    case KEY_F5:
+    case KEY_F5: {
+        int n = activePlotCount(st);
+        if (n > 2) {
+            st->table_col_offset = (st->table_col_offset + 1) % (n - 1);
+            st->dirty_mask = CALC_DIRTY_FULL;
+        } else {
+            switchSymbToPlot(st);
+        }
+        break;
+    }
+    case KEY_SYMB:
+        enterSymbMode(st);
+        break;
     case KEY_F6:
     case KEY_PLOT:
-        st->mode = MODE_PLOT;
-        st->dirty_mask = CALC_DIRTY_FULL;
+        switchSymbToPlot(st);
         break;
     default:
         break;
     }
+    if ((key == KEY_UP || key == KEY_DOWN || key == KEY_F1 || key == KEY_F2) &&
+        (!usableTable(st->table_x0, step) || st->table_x0 == prev_x)) {
+        st->table_x0 = prev_x;
+        setToast(st, "Table limit");
+    }
 }
 
-static void handlePlotKey(CalcState *st, uint32_t key) {
-    if (st->popup == POPUP_PLOT_CALC) {
+static void handlePlotKey(CalcState *st, uint32_t key, bool is_repeat) {
+    if (st->popup != POPUP_NONE) {
         handlePopupKey(st, key);
         return;
     }
 
-    if (st->plot_editing_fx) {
-        if (key == KEY_F6) {
-            st->plot_editing_fx = false;
-            st->dirty_mask = CALC_DIRTY_FULL;
-            return;
-        }
-        if (key == KEY_F1 || key == KEY_UP || key == KEY_DOWN) {
-            char draft[CALC_EXPR_MAX];
-            copyStrSafe(draft, sizeof(draft), st->plot_edit.buf);
-            st->plot_edit_slot = 1 - st->plot_edit_slot;
-            editorSetText(&st->plot_edit, st->plot_other_draft, 36);
-            copyStrSafe(st->plot_other_draft, sizeof(st->plot_other_draft), draft);
-            resetCursorBlink(st);
-            st->dirty_mask = CALC_DIRTY_FULL;
-            return;
-        }
-        if (key == KEY_F2) {
-            editorClear(&st->plot_edit);
-            resetCursorBlink(st);
-            st->dirty_mask = CALC_DIRTY_FULL;
-            return;
-        }
-        if (key == KEY_F3) {
-            editorInsert(&st->plot_edit, "y", 0, 36);
-            resetCursorBlink(st);
-            st->dirty_mask = CALC_DIRTY_FULL;
-            return;
-        }
-        if (key == KEY_F4) {
-            editorInsert(&st->plot_edit, "=", 0, 36);
-            resetCursorBlink(st);
-            st->dirty_mask = CALC_DIRTY_FULL;
-            return;
-        }
-        if ((key == KEY_ENTER && st->shift == 0) || key == KEY_F5) {
-            st->plot_editing_fx = false;
-            st->plot_trace_branch = 0;
-            for (int slot = 0; slot < CALC_PLOT_SLOTS; ++slot) {
-                const char *s = slot == st->plot_edit_slot ? st->plot_edit.buf : st->plot_other_draft;
-                while (*s == ' ') ++s;
-                if ((slot == 0 && *s == '\0') || strcmp(st->plot_expr[slot], s) == 0) continue;
-
-                copyStrSafe(st->plot_expr[slot], sizeof(st->plot_expr[slot]), s);
-                st->plot_active[slot] = *s != '\0';
-                invalidatePlotSlot(st, slot);
-                if (st->plot_active[slot]) {
-                    if (slot == 0) {
-                        st->plot_y_fitted = false;
-                        applySquareYRange(st, 0.0);
-                        st->plot_autocenter_pending = true;
-                    }
-                    queuePlotCompile(st, slot, false);
-                } else {
-                    st->plot_compile_queue &= (uint8_t)~(1U << slot);
-                    st->plot_trace_fn = 0;
-                }
-            }
-            resamplePlot(st, false);
-            return;
-        }
-        if (handleEditorKey(st, &st->plot_edit, 36, key, false)) {
-            resetCursorBlink(st);
-            st->dirty_mask = CALC_DIRTY_FULL;
-        } else if (st->shift != 0) {
-            st->shift = 0;
-            st->dirty_mask |= CALC_DIRTY_TOP;
-        }
-        return;
+    /* Normal Plot navigation / controls */
+    bool shifted = (st->shift != 0) || (is_repeat && ll_vm_is_key_down(KEY_SHIFT) != 0U);
+    if (st->shift != 0) {
+        st->shift = 0;
     }
 
-    /* Normal Plot navigation / controls */
-    bool shifted = (st->shift != 0);
     if (shifted) {
-        st->shift = 0;
+        if (key == KEY_PLOT) { openPlotSetupPopup(st); return; }
+        if (key == KEY_NUM)  { openNumSetupPopup(st); return; }
+        if (key == KEY_SYMB) { openModesPopup(st); return; }
+    }
+
+    /* Quick jump Trace to f1..f4 via keys 1..4 */
+    if (!shifted && (key == KEY_1 || key == KEY_2 || key == KEY_3 || key == KEY_4)) {
+        int s = (key == KEY_1) ? 0 : ((key == KEY_2) ? 1 : ((key == KEY_3) ? 2 : 3));
+        if (plotSlotEnabled(st, s)) {
+            st->plot_trace_fn = s;
+            st->plot_trace_branch = 0;
+            st->plot_trace_mode = true;
+            st->dirty_mask = CALC_DIRTY_FULL;
+        } else {
+            snprintf(st->scratch, sizeof(st->scratch), "f%d empty/off (SYMB)", s + 1);
+            setToast(st, st->scratch);
+            st->dirty_mask = CALC_DIRTY_FULL;
+        }
+        return;
     }
 
     switch (key) {
@@ -3538,8 +5162,14 @@ static void handlePlotKey(CalcState *st, uint32_t key) {
         } else {
             st->plot_y_fitted = true;
             st->plot_autocenter_pending = false;
-            if (plotSamplesMatchView(st, 0)) {
-                applyAutoYRange(st, st->plot_data[0].y_min_auto, st->plot_data[0].y_max_auto);
+            bool all_ready = true;
+            for (int s = 0; s < CALC_PLOT_SLOTS; s++) {
+                if (plotSlotEnabled(st, s) && !st->plot_data[s].is_implicit && !plotSamplesMatchView(st, s)) {
+                    all_ready = false;
+                    break;
+                }
+            }
+            if (all_ready && applyMergedAutoYRange(st)) {
                 if (anyPlotImplicit(st)) {
                     resamplePlot(st, false);
                 } else {
@@ -3554,8 +5184,10 @@ static void handlePlotKey(CalcState *st, uint32_t key) {
     case KEY_BACKSPACE:
         st->plot_x_min = PLOT_DEFAULT_XMIN;
         st->plot_x_max = PLOT_DEFAULT_XMAX;
+        st->plot_y_fitted = false;
         applySquareYRange(st, 0.0);
         st->trace_px = PLOT_W / 2;
+        st->trace_exact_x = NAN;
         st->plot_autocenter_pending = true;
         resamplePlot(st, false);
         break;
@@ -3567,18 +5199,12 @@ static void handlePlotKey(CalcState *st, uint32_t key) {
         break;
 
     case KEY_NUM:
-        st->mode = MODE_TABLE;
-        st->dirty_mask = CALC_DIRTY_FULL;
+        enterTableMode(st);
         break;
 
     case KEY_F5:
     case KEY_SYMB:
-        st->plot_edit_slot = 0;
-        editorSetText(&st->plot_edit, st->plot_expr[0], 36);
-        copyStrSafe(st->plot_other_draft, sizeof(st->plot_other_draft), st->plot_expr[1]);
-        st->plot_editing_fx = true;
-        resetCursorBlink(st);
-        st->dirty_mask = CALC_DIRTY_FULL;
+        enterSymbMode(st);
         break;
 
     case KEY_F6:
@@ -3589,11 +5215,13 @@ static void handlePlotKey(CalcState *st, uint32_t key) {
 
     case KEY_LEFT:
         if (st->plot_trace_mode) {
+            st->trace_exact_x = NAN;
             int step = shifted ? 10 : 1;
             st->trace_px -= step;
             if (st->trace_px < 0) st->trace_px = 0;
-            st->dirty_mask = CALC_DIRTY_FULL;
+            st->dirty_mask |= CALC_DIRTY_TRACE;
         } else {
+            st->trace_exact_x = NAN;
             double dx = 0.15 * (st->plot_x_max - st->plot_x_min);
             st->plot_x_min -= dx;
             st->plot_x_max -= dx;
@@ -3604,11 +5232,13 @@ static void handlePlotKey(CalcState *st, uint32_t key) {
 
     case KEY_RIGHT:
         if (st->plot_trace_mode) {
+            st->trace_exact_x = NAN;
             int step = shifted ? 10 : 1;
             st->trace_px += step;
             if (st->trace_px >= PLOT_W) st->trace_px = PLOT_W - 1;
-            st->dirty_mask = CALC_DIRTY_FULL;
+            st->dirty_mask |= CALC_DIRTY_TRACE;
         } else {
+            st->trace_exact_x = NAN;
             double dx = 0.15 * (st->plot_x_max - st->plot_x_min);
             st->plot_x_min += dx;
             st->plot_x_max += dx;
@@ -3619,19 +5249,42 @@ static void handlePlotKey(CalcState *st, uint32_t key) {
 
     case KEY_UP:
     case KEY_DOWN: {
-        if (!shifted && st->plot_trace_mode && st->plot_active[1] && st->plot_data[1].valid) {
-            st->plot_trace_fn = 1 - st->plot_trace_fn;
-        } else if (!shifted && st->plot_trace_mode && st->plot_data[0].is_implicit) {
-            st->plot_trace_branch += (key == KEY_UP) ? -1 : 1;
-        } else {
-            double dy = 0.15 * (st->plot_y_max - st->plot_y_min);
-            st->plot_y_min += (key == KEY_UP) ? dy : -dy;
-            st->plot_y_max += (key == KEY_UP) ? dy : -dy;
-            st->plot_y_fitted = false;
-            if (anyPlotImplicit(st)) {
-                resamplePlot(st, false);
+        int dir = (key == KEY_UP) ? -1 : 1;
+        int cur = plotSlotEnabled(st, st->plot_trace_fn) ? st->plot_trace_fn : firstActivePlotSlot(st);
+        if (!shifted && st->plot_trace_mode && cur >= 0) {
+            int branches = st->plot_data[cur].is_implicit
+                               ? plotGetImplicitBranchCount(st, cur, st->trace_px)
+                               : 0;
+            if (branches > 1) {
+                int b = ((st->plot_trace_branch % branches) + branches) % branches;
+                int nb = b + dir;
+                if (nb >= 0 && nb < branches) {
+                    st->plot_trace_branch = nb;
+                    st->dirty_mask = CALC_DIRTY_FULL;
+                    break;
+                }
+            }
+            if (activePlotCount(st) > 1) {
+                int nxt = nextActivePlotSlot(st, cur, dir);
+                if (nxt >= 0) {
+                    st->plot_trace_fn = nxt;
+                    st->plot_trace_branch = 0;
+                    st->dirty_mask = CALC_DIRTY_FULL;
+                    break;
+                }
+            } else if (branches > 1) {
+                st->plot_trace_branch += dir;
+                st->dirty_mask = CALC_DIRTY_FULL;
                 break;
             }
+        }
+        double dy = 0.15 * (st->plot_y_max - st->plot_y_min);
+        st->plot_y_min += (key == KEY_UP) ? dy : -dy;
+        st->plot_y_max += (key == KEY_UP) ? dy : -dy;
+        st->plot_y_fitted = false;
+        if (anyPlotImplicit(st)) {
+            resamplePlot(st, false);
+            break;
         }
         st->dirty_mask = CALC_DIRTY_FULL;
         break;
@@ -3654,6 +5307,7 @@ static void handleHistoryBrowseKey(CalcState *st, uint32_t key) {
 
     switch (key) {
     case KEY_UP:
+        if (shifted) { st->shift = 0; st->dirty_mask |= CALC_DIRTY_TOP; }
         if (st->hist_focus > 0) {
             st->hist_focus--;
             st->hist_hscroll = 0;
@@ -3663,6 +5317,7 @@ static void handleHistoryBrowseKey(CalcState *st, uint32_t key) {
         return;
 
     case KEY_DOWN:
+        if (shifted) { st->shift = 0; st->dirty_mask |= CALC_DIRTY_TOP; }
         if (st->hist_focus + 1 < st->hist_count) {
             st->hist_focus++;
             st->hist_hscroll = 0;
@@ -3694,6 +5349,7 @@ static void handleHistoryBrowseKey(CalcState *st, uint32_t key) {
     }
 
     case KEY_F1: /* CopyE */
+        st->shift = 0;
         editorSetText(&st->editor, st->hist[st->hist_focus].expr, CALC_ED_VIS_CHARS);
         st->hist_focus = -1;
         st->hist_hscroll = 0;
@@ -3702,6 +5358,7 @@ static void handleHistoryBrowseKey(CalcState *st, uint32_t key) {
         return;
 
     case KEY_F2: /* CopyR */
+        st->shift = 0;
         if (!st->hist[st->hist_focus].is_error) {
             if (!insertEditorResult(st, st->hist[st->hist_focus].result)) return;
         }
@@ -3712,17 +5369,18 @@ static void handleHistoryBrowseKey(CalcState *st, uint32_t key) {
         return;
 
     case KEY_F3:
-    case KEY_APPS:
-    case KEY_NUM:
+        st->shift = 0;
         handleToggleSD(st);
         return;
 
     case KEY_F4: /* 2D Pretty-Print View */
+        st->shift = 0;
         openPrettyPopup(st, st->hist_focus);
         return;
 
     case KEY_F5:
     case KEY_BACKSPACE: {
+        st->shift = 0;
         int idx = st->hist_focus;
         if (idx >= 0 && idx < st->hist_count) {
             st->hist.erase(idx, st->hist_count);
@@ -3744,6 +5402,7 @@ static void handleHistoryBrowseKey(CalcState *st, uint32_t key) {
     }
 
     case KEY_F6: /* Edit */
+        st->shift = 0;
         st->hist_focus = -1;
         st->hist_hscroll = 0;
         resetCursorBlink(st);
@@ -3765,8 +5424,20 @@ static void handleHistoryBrowseKey(CalcState *st, uint32_t key) {
         st->dirty_mask = CALC_DIRTY_FULL;
         return;
 
+    case KEY_SYMB:
+        st->shift = 0;
+        enterSymbMode(st);
+        return;
+
     case KEY_PLOT:
+        st->shift = 0;
         enterPlotMode(st);
+        return;
+
+    case KEY_NUM:
+        st->shift = 0;
+        st->hist_focus = -1;
+        enterTableMode(st);
         return;
 
     default:
@@ -3863,24 +5534,36 @@ static void handleCalcKey(CalcState *st, uint32_t key) {
         return;
     }
 
+    /* HP 39gII View Trinity (SYMB/PLOT/NUM) works even if ALPHA is active */
+    if (key == KEY_SYMB) {
+        if (st->shift != 0) {
+            openModesPopup(st);
+        } else {
+            enterSymbMode(st);
+        }
+        return;
+    }
+    if (key == KEY_PLOT) {
+        if (st->shift != 0) {
+            openPlotSetupPopup(st);
+        } else {
+            enterPlotMode(st);
+        }
+        return;
+    }
+    if (key == KEY_NUM) {
+        if (st->shift != 0) {
+            openNumSetupPopup(st);
+        } else {
+            enterTableMode(st);
+        }
+        return;
+    }
+
     /* Hardware shortcut keys (when not in ALPHA letter entry) */
     if (st->alpha == 0 && st->shift == 0) {
-        if (key == KEY_APPS || key == KEY_NUM) {
-            handleToggleSD(st);
-            return;
-        }
-        if (key == KEY_PLOT) {
-            enterPlotMode(st);
-            return;
-        }
         if (key == KEY_MATH) {
             openCatalogPopup(st);
-            return;
-        }
-        if (key == KEY_SYMB) {
-            st->popup = POPUP_CAS;
-            st->popup_sel = 0;
-            st->dirty_mask = CALC_DIRTY_FULL;
             return;
         }
         if (key == KEY_VARS) {
@@ -3936,6 +5619,27 @@ static void dispatchKey(CalcState *st, uint32_t key, bool is_repeat) {
     if (st == NULL) return;
     SystemNotifyUserActivity();
 
+    // Pending I/O owns the mailbox. A key must not replace the active
+    // editor or cause a second save before the first reply is consumed.
+    if (gridPopup(st->popup) && st->grid.pending) {
+        if (key == KEY_ON && !st->shift && st->grid.data.cmd == GRID_SAVE)
+            st->engine.abortCurrent();
+        st->shift = 0;
+        return;
+    }
+    if (gridPopup(st->popup) && st->grid.editing && st->grid.dirty &&
+        (key == KEY_APPS || key == KEY_HOME || (key == KEY_ON && st->shift))) {
+        st->shift = 0;
+        setToast(st, "F5: Save    F6: Back");
+        refreshIndicators(st, false);
+        st->dirty_mask |= CALC_DIRTY_TOP | CALC_DIRTY_SOFT;
+        return;
+    }
+    if (gridPopup(st->popup) && !st->shift && (key == KEY_ON || key == KEY_VIEWS)) {
+        gridKey(st, KEY_F6);
+        return;
+    }
+
     /* Global SHIFT + ON -> Shutdown */
     if (!is_repeat && key == KEY_ON && st->shift != 0) {
         st->shift = 0;
@@ -3947,36 +5651,83 @@ static void dispatchKey(CalcState *st, uint32_t key, bool is_repeat) {
     /* Modifiers */
     if (!is_repeat && key == KEY_SHIFT) {
         st->shift = (st->shift == 0) ? 1 : 0;
+        if (gridPopup(st->popup)) st->dirty_mask |= CALC_DIRTY_SOFT;
         refreshIndicators(st, false);
         st->dirty_mask |= CALC_DIRTY_TOP;
         return;
     }
     if (!is_repeat && key == KEY_ALPHA) {
-        if (st->alpha == 0) st->alpha = 2;      /* a..z */
-        else if (st->alpha == 2) st->alpha = 1; /* A..Z */
-        else st->alpha = 0;                     /* off  */
+        if (st->shift != 0) {
+            /* SHIFT+ALPHA = lowercase alpha toggle */
+            st->shift = 0;
+            st->alpha = (st->alpha == 2) ? 0 : 2;
+        } else {
+            /* ALPHA cycles off -> a..z -> A..Z -> off */
+            if (st->alpha == 0) st->alpha = 2;
+            else if (st->alpha == 2) st->alpha = 1;
+            else st->alpha = 0;
+        }
         refreshIndicators(st, false);
         st->dirty_mask |= CALC_DIRTY_TOP;
         return;
     }
 
-    /* Global HOME -> Exit cleanly to ExistOS Apps home */
+    // A late solver result must not move the cursor after navigation.
+    if (key != KEY_ON) st->follow_root = false;
+
+    // Never let an auxiliary shortcut free a draft behind the user's back.
+    if (st->shift && (key == KEY_HOME || key == KEY_VIEWS) &&
+        (st->popup == POPUP_MATRIX || st->popup == POPUP_LIST ||
+         st->popup == POPUP_PLOT_SETUP || st->popup == POPUP_NUM_SETUP || st->popup == POPUP_JUMP_X)) {
+        st->shift = 0;
+        setToast(st, "Finish editing or press F6");
+        refreshIndicators(st, false);
+        st->dirty_mask |= CALC_DIRTY_TOP;
+        return;
+    }
+
+    /* HOME always selects the calculator. APPS is the desktop exit. */
     if (!is_repeat && key == KEY_HOME) {
+        if (st->shift != 0) {
+            openModesPopup(st);
+            refreshIndicators(st, false);
+            return;
+        }
+        st->alpha = 0;
+        closePopup(st);
+        st->plot_editing_fx = false;
+        st->mode = MODE_CALC;
+        st->hist_focus = -1;
+        st->hist_hscroll = 0;
+        resetCursorBlink(st);
+        refreshIndicators(st, false);
+        return;
+    }
+
+    /* Global SHIFT + APPS -> Info toast; unshifted APPS -> Exit to Desktop */
+    if (!is_repeat && key == KEY_APPS) {
+        if (st->shift != 0) {
+            st->shift = 0;
+            setToast(st, "ExistOS HP39gII | Giac CAS");
+            refreshIndicators(st, false);
+            st->dirty_mask |= CALC_DIRTY_TOP;
+            return;
+        }
         st->exit_code = CALC_EXIT_HOME;
         st->running = false;
         return;
     }
 
-    /* Global ON (unshifted) -> Cancel / Close / Clear */
+    /* Global ON (unshifted) -> Cancel / Close / Clear / Back to Calc */
     if (!is_repeat && key == KEY_ON) {
         if (st->engine.isBusy()) {
             st->plot_compile_queue = 0U;
+            st->plot_autocenter_pending = st->plot_autofit_pending = st->plot_autofit_queued = false;
             st->engine.abortCurrent();
             setToast(st, "Cancelling...");
         } else if (st->popup != POPUP_NONE) {
-            st->popup = POPUP_NONE;
-            st->dirty_mask = CALC_DIRTY_FULL;
-        } else if (st->mode == MODE_PLOT && st->plot_editing_fx) {
+            closePopup(st);
+        } else if (st->plot_editing_fx) {
             st->plot_editing_fx = false;
             st->dirty_mask = CALC_DIRTY_FULL;
         } else if (st->mode == MODE_CALC && st->hist_focus >= 0) {
@@ -3988,39 +5739,60 @@ static void dispatchKey(CalcState *st, uint32_t key, bool is_repeat) {
             editorClear(&st->editor);
             resetCursorBlink(st);
             st->dirty_mask |= CALC_DIRTY_ED;
+        } else if (st->mode != MODE_CALC) {
+            st->mode = MODE_CALC;
+            resetCursorBlink(st);
+            st->dirty_mask = CALC_DIRTY_FULL;
         }
         return;
     }
 
-    /* Global VIEWS -> Close popup / Exit Table->Plot / Exit Plot->Calc / Exit Calc->Home */
+    /* Global SHIFT + VIEWS -> Help; unshifted VIEWS -> step back views */
     if (!is_repeat && key == KEY_VIEWS) {
+        if (st->shift != 0) {
+            openHelpPopup(st);
+            refreshIndicators(st, false);
+            return;
+        }
         if (st->popup != POPUP_NONE) {
-            st->popup = POPUP_NONE;
+            closePopup(st);
+        } else if (st->plot_editing_fx) {
+            st->plot_editing_fx = false;
             st->dirty_mask = CALC_DIRTY_FULL;
         } else if (st->mode == MODE_TABLE) {
-            st->mode = MODE_PLOT;
-            st->dirty_mask = CALC_DIRTY_FULL;
+            switchSymbToPlot(st);
         } else if (st->mode == MODE_PLOT) {
-            if (st->plot_editing_fx) {
-                st->plot_editing_fx = false;
-            } else {
-                st->mode = MODE_CALC;
-                resetCursorBlink(st);
-            }
+            enterSymbMode(st);
+        } else if (st->mode == MODE_SYMB) {
+            st->mode = MODE_CALC;
+            resetCursorBlink(st);
             st->dirty_mask = CALC_DIRTY_FULL;
         } else {
-            st->exit_code = CALC_EXIT_HOME;
-            st->running = false;
+            enterSymbMode(st);
         }
         return;
     }
 
-    if (st->mode == MODE_TABLE) {
+    if (is_repeat && key == KEY_BACKSPACE &&
+        (st->hist_focus >= 0 || st->popup == POPUP_VARS ||
+         (st->mode == MODE_SYMB && !st->plot_editing_fx))) return;
+
+    const bool consume_shift = st->shift != 0;
+    if (st->mode == MODE_SYMB) {
+        handleSymbKey(st, key);
+    } else if (st->mode == MODE_TABLE) {
         handleTableKey(st, key);
     } else if (st->mode == MODE_PLOT) {
-        handlePlotKey(st, key);
+        handlePlotKey(st, key, is_repeat);
     } else {
         handleCalcKey(st, key);
+    }
+    if (consume_shift && gridPopup(st->popup)) st->dirty_mask |= CALC_DIRTY_SOFT;
+    // SHIFT is one-shot even if the popup ignores this key. Otherwise
+    // pressing ON to dismiss the popup can unexpectedly power off.
+    if (consume_shift) {
+        st->shift = 0;
+        st->dirty_mask |= CALC_DIRTY_TOP;
     }
 
     refreshIndicators(st, false);
@@ -4033,7 +5805,11 @@ static void dispatchKey(CalcState *st, uint32_t key, bool is_repeat) {
 static void pollEngineResults(CalcState *st) {
     if (st == NULL) return;
 
+    bool context_changed = false;
+    if (gridPopup(st->popup) && st->grid.pending && st->engine.takeGrid(&st->grid.data))
+        context_changed = finishGrid(st);
     if (st->engine.takeEvalResult(&st->tmp_eval)) {
+        context_changed = true;
         st->eval_pending = false;
         if (st->tmp_eval.status == CALC_ERR_ABORTED) {
             setToast(st, "Cancelled");
@@ -4052,7 +5828,7 @@ static void pollEngineResults(CalcState *st) {
             st->history_dirty = true;
             const char *current = st->editor.buf;
             while (*current == ' ') current++;
-            if (!is_err && strcmp(current, st->pending_expr) == 0) {
+            if (st->eval_from_editor && !is_err && strcmp(current, st->pending_expr) == 0) {
                 editorClear(&st->editor);
             }
         }
@@ -4069,24 +5845,29 @@ static void pollEngineResults(CalcState *st) {
 
     if (st->engine.takeVarsList(&st->vars_list)) {
         st->vars_pending = false;
-        if (st->popup_sel >= st->vars_list.count) {
+        refreshIndicators(st, false);
+        if (st->popup == POPUP_VARS && st->popup_sel >= st->vars_list.count) {
             st->popup_sel = (st->vars_list.count > 0) ? (st->vars_list.count - 1) : 0;
+            if (st->vars_scroll > st->popup_sel) st->vars_scroll = st->popup_sel;
         }
         st->dirty_mask |= CALC_DIRTY_HIST;
     }
 
     if (st->engine.takePurgeDone()) {
+        context_changed = true;
         st->purge_pending = false;
+        refreshIndicators(st, false);
+        st->vars_list.count = 0;
         if (st->popup == POPUP_VARS && st->engine.beginListVars()) {
             st->vars_pending = true;
         }
         st->dirty_mask |= CALC_DIRTY_HIST;
     }
 
-    if (const CalcPlotData *result = st->engine.takePlotResult()) {
+    if (CalcPlotData *result = st->engine.takePlotResult()) {
         st->plot_pending = false;
         int slot = (result->slot >= 0 && result->slot < CALC_PLOT_SLOTS) ? result->slot : 0;
-        if (st->plot_active[slot] && !plotSlotPending(st, slot) &&
+        if (plotSlotEnabled(st, slot) && !plotSlotPending(st, slot) &&
             st->plot_pending_revision == st->plot_revision[slot]) {
             if (result->aborted) {
                 setToast(st, "Plot cancelled");
@@ -4094,18 +5875,29 @@ static void pollEngineResults(CalcState *st) {
                        result->x_min == st->plot_x_min && result->x_max == st->plot_x_max &&
                        (!result->is_implicit ||
                         (result->y_min == st->plot_y_min && result->y_max == st->plot_y_max))) {
-                st->plot_data[slot] = *result;
+                st->plot_data[slot].adoptResult(*result);
                 st->plot_deg_compiled[slot] = st->plot_pending_deg;
-                if (slot == 0 && st->plot_data[0].valid) {
-                    if (st->plot_autofit_pending) {
+                if (!st->plot_data[slot].valid && st->plot_data[slot].err_msg[0] != '\0' &&
+                    activePlotCount(st) > 1) {
+                    snprintf(st->scratch, sizeof(st->scratch), "f%d: %s",
+                             slot + 1, st->plot_data[slot].err_msg);
+                    setToast(st, st->scratch);
+                }
+                if (st->plot_data[slot].valid && st->plot_compile_queue == 0U) {
+                    if (st->plot_autofit_pending && st->plot_y_fitted) {
                         st->plot_autofit_pending = false;
-                        applyAutoYRange(st, st->plot_data[0].y_min_auto, st->plot_data[0].y_max_auto);
-                        if (anyPlotImplicit(st)) resamplePlot(st, false);
+                        if (applyMergedAutoYRange(st) && anyPlotImplicit(st)) {
+                            resamplePlot(st, false);
+                        }
                     } else if (st->plot_autocenter_pending && !st->plot_y_fitted) {
                         ensureSquareCurveVisible(st);
                         st->plot_autocenter_pending = false;
-                        if (st->plot_active[1] && st->plot_data[1].is_implicit &&
-                            !plotSamplesMatchView(st, 1)) queuePlotCompile(st, 1, false);
+                        for (int s = 0; s < CALC_PLOT_SLOTS; s++) {
+                            if (plotSlotEnabled(st, s) && st->plot_data[s].is_implicit &&
+                                !plotSamplesMatchView(st, s)) {
+                                queuePlotCompile(st, s, false);
+                            }
+                        }
                     }
                 }
             } else if (st->plot_pending_deg == st->deg_mode) {
@@ -4118,13 +5910,19 @@ static void pollEngineResults(CalcState *st) {
     }
 
     CalcRootResult root;
-    if (st->engine.takePlotRoot(&root) && st->mode == MODE_PLOT &&
+    const bool got_root = st->engine.takePlotRoot(&root);
+    if (got_root) {
+        refreshIndicators(st, false);
+        st->dirty_mask = CALC_DIRTY_FULL;
+    }
+    if (got_root && st->follow_root && st->mode == MODE_PLOT &&
         !st->plot_pending && st->plot_compile_queue == 0U &&
-        st->plot_active[0] && (!root.intersection || st->plot_active[1])) {
+        plotSlotEnabled(st, st->plot_root_slot1) &&
+        (!root.intersection || plotSlotEnabled(st, st->plot_root_slot2))) {
         if (root.aborted) {
             setToast(st, "Cancelled");
         } else if (root.found) {
-            st->plot_trace_fn = 0;
+            st->plot_trace_fn = st->plot_root_slot1;
             plotJumpTraceToX(st, root.x);
             char sx[16], sy[16];
             formatCompactNum(root.x, sx, sizeof(sx));
@@ -4138,7 +5936,15 @@ static void pollEngineResults(CalcState *st) {
         st->dirty_mask = CALC_DIRTY_FULL;
     }
 
+    if (context_changed) {
+        // Even a fast RPN program may contain folded values of CAS variables.
+        for (int slot = 0; slot < CALC_PLOT_SLOTS; ++slot) {
+            if (st->engine.plotUsesCas(slot))
+                invalidatePlotSlot(st, slot);
+        }
+    }
     if (st->engine.takeResetDone()) {
+        context_changed = true;
         st->reset_pending = false;
         for (int slot = 0; slot < CALC_PLOT_SLOTS; ++slot) invalidatePlotSlot(st, slot);
         setToast(st, "CAS restarted");
@@ -4146,7 +5952,10 @@ static void pollEngineResults(CalcState *st) {
         st->dirty_mask |= (CALC_DIRTY_TOP | CALC_DIRTY_HIST);
     }
 
-    startQueuedPlotCompile(st);
+    if (context_changed && (st->mode == MODE_PLOT || st->mode == MODE_TABLE))
+        resamplePlot(st, false);
+    else
+        startQueuedPlotCompile(st);
 }
 
 } /* namespace */
@@ -4213,6 +6022,8 @@ extern "C" int RunNativeCalc(UI_Display *disp) {
             uint32_t press = ev >> 16;
             uint32_t key = ev & 0xFFFFU;
             if (press != 0U) {
+                if (gridPopup(st->popup) && st->grid.pending && !st->engine.isBusy())
+                    pollEngineResults(st);
                 CalcMode prev_mode = st->mode;
                 CalcPopup prev_popup = st->popup;
                 bool prev_plot_ed = st->plot_editing_fx;
@@ -4277,7 +6088,7 @@ extern "C" int RunNativeCalc(UI_Display *disp) {
         bool has_cursor =
             ((st->mode == MODE_CALC && st->hist_focus < 0 && st->popup == POPUP_NONE &&
               !st->engine.isBusy()) ||
-             (st->mode == MODE_PLOT && st->plot_editing_fx));
+             (st->mode == MODE_SYMB && st->plot_editing_fx && st->popup == POPUP_NONE));
         if (has_cursor && (uint32_t)(now_ms - st->last_blink_ms) >= CURSOR_BLINK_MS) {
             st->last_blink_ms = now_ms;
             st->cursor_visible = !st->cursor_visible;
@@ -4290,8 +6101,8 @@ extern "C" int RunNativeCalc(UI_Display *disp) {
                                   true, st->cursor_visible);
                 } else {
                     drawEditorBox(disp, &st->plot_edit,
-                                  16, 50, 224, 16,
-                                  20, 52, 36,
+                                  14, 50, 228, 16,
+                                  18, 52, 36,
                                   true, st->cursor_visible);
                 }
                 disp->endFrame();

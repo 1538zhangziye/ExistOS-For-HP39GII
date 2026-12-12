@@ -105,6 +105,14 @@ int main() {
     render(("x" + std::string(16, '!')).c_str(), false, 0, false);
     render(std::string(4097, 'x').c_str(), false, 0, false);
     render("\xe2\x88", false, 0, false);
+    assert(calcPrettyHasRichMath("mu"));
+    assert(!calcPrettyHasRichMath("my_list[0]"));
+    assert(!calcPrettyHasRichMath("floor(3.5)"));
+    assert(!calcPrettyHasRichMath("bool(x)"));
+    assert(calcPrettyHasRichMath("polar_complex(2,pi/4)"));
+    render("diff(f(x),x,n+1)", false, 0);
+    render("diff(f(x),x,1/2)", false, 0);
+    render(("x" + std::string(13, '!')).c_str(), false, 0, false);
     render("sqrt(x)", false, 0);
     calcPrettyReleaseCache();
     calcPrettyReleaseCache();

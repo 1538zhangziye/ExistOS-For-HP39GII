@@ -71,6 +71,9 @@ SECTIONS
 		*(COMMON)
 		. = ALIGN(4096);
 		*(.vm_nocache_bss .vm_nocache_bss.*)
+		/* Pack the pager DMA buffer into the uncached gap after the L2
+		 * tables, before the first cacheable Seg-0 page. */
+		*(.vm_dma_bss)
 		. = ALIGN(4096);
 		__cached_bss_start__ = .;
 		*(SORT_BY_ALIGNMENT(.cached_bss) SORT_BY_ALIGNMENT(.cached_bss.*))

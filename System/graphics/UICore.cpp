@@ -132,6 +132,7 @@ SimpShell *console = NULL;
 volatile bool UIForceRefresh = false;
 
 static int curPage = PAGE_APPS;
+static int lastDesktopPage = PAGE_INFO; /* VIEWS target on Apps */
 static int home_sel = 0; /* 0=Calc hero, 1=Files, 2=Term, 3=Sys, 4=Set */
 static int set_sel = 0;
 static int set_scroll = 0;
@@ -228,7 +229,7 @@ static void initConsole(void);
 static void freeFileManager(void);
 static void closeFileViewer(void);
 static void openFileManager(void);
-static void switchPage(int newPage);
+static void switchPage(int newPage, bool redraw = true);
 static void performShutdown(void);
 static void UI_keyScanner(void *arg);
 
@@ -449,6 +450,9 @@ static void sysRefreshDisk(void) {
 }
 
 static void launchCalc(void) {
+    /* Release file buffers before allocating Calc and always return to Apps. */
+    home_sel = 0;
+    switchPage(PAGE_APPS, false);
     config_flush_if_dirty();
     drainKeyFifo();
     int ret = RunNativeCalc(uidisp);
@@ -554,18 +558,24 @@ void UI_Resume(void) {
  * Unified Chrome: Top Status Bar & Bottom Softkey Bar
  * ============================================================================ */
 
-static const char *activeTopTitle(void) {
-    switch (curPage) {
+static const char *desktopTitle(int page) {
+    switch (page) {
     case PAGE_APPS:  return UI_TAB_APPS;
-    case PAGE_FILES:
-        if (viewer_active && viewer_name[0] != '\0') return viewer_name;
-        return (fm_path_buf != NULL && fm_path_buf[0] != '\0') ? fm_path_buf : "/";
+    case PAGE_FILES: return UI_TAB_FILES;
     case PAGE_TERM:  return UI_TAB_TERM;
     case PAGE_SYS:   return UI_TAB_SYS;
     case PAGE_SET:   return UI_TAB_SET;
     case PAGE_INFO:  return UI_TAB_INFO;
     default:         return UI_APP_TITLE;
     }
+}
+
+static const char *activeTopTitle(void) {
+    if (curPage == PAGE_FILES) {
+        if (viewer_active && viewer_name[0] != '\0') return viewer_name;
+        return (fm_path_buf != NULL && fm_path_buf[0] != '\0') ? fm_path_buf : "/";
+    }
+    return desktopTitle(curPage);
 }
 
 static void drawTopBar(void) {
@@ -617,6 +627,15 @@ static void drawTopBar(void) {
     int max_title_w = rx - 10;
     if (max_title_w > 16) {
         uidisp->draw_text_clipped(5, UI_TOPBAR_Y, max_title_w, 12, UI_COL_WHITE, -1, activeTopTitle());
+        if (curPage == PAGE_APPS) {
+            int x = 5 + uidisp->measure_text_px(UI_TAB_APPS, 12) + 12;
+            const char *target = desktopTitle(lastDesktopPage);
+            int label_x = x + uidisp->measure_text_px("VIEWS", 8) + 5;
+            if (label_x + uidisp->measure_text_px(target, 12) <= rx - 5) {
+                uidisp->draw_text_raw(x, UI_TOPBAR_Y + 3, 8, UI_COL_BORDER, -1, "VIEWS");
+                uidisp->draw_text_raw(label_x, UI_TOPBAR_Y, 12, UI_COL_WHITE, -1, target);
+            }
+        }
     }
 
     uidisp->resetClip();
@@ -646,12 +665,7 @@ static void drawSoftkeyBar(void) {
         labels[5] = UI_SK_DONE;
         active_idx = 5;
     } else {
-        labels[0] = UI_TAB_APPS;
-        labels[1] = UI_TAB_FILES;
-        labels[2] = UI_TAB_TERM;
-        labels[3] = UI_TAB_SYS;
-        labels[4] = UI_TAB_SET;
-        labels[5] = UI_TAB_INFO;
+        for (int i = 0; i < UI_SOFTKEY_COUNT; ++i) labels[i] = desktopTitle(i);
         active_idx = curPage;
     }
 
@@ -779,15 +793,15 @@ static void drawPageApps(void) {
     uidisp->draw_text_centered(hx + 4, hy + 48, hw - 8, 12, UI_COL_INK, -1, "Calc");
     uidisp->draw_text_centered(hx + 4, hy + 62, hw - 8, 8, UI_COL_MUTED, -1, UI_APPS_SUB_CAS);
 
-    /* [ENTER] pill */
+    /* HOME always launches Calc, even when another tile has focus. */
     const int px = hx + (hw - 56) / 2;
     const int py = hy + 72;
     if (hero_focus) {
         uidisp->draw_round_rect(px, py, 56, 11, UI_COL_INK, UI_COL_INK);
-        uidisp->draw_text_centered(px, py + 2, 56, 8, UI_COL_WHITE, -1, "[ENTER]");
+        uidisp->draw_text_centered(px, py + 2, 56, 8, UI_COL_WHITE, -1, "[HOME]");
     } else {
         uidisp->draw_round_rect(px, py, 56, 11, UI_COL_BORDER, UI_COL_PILL_BG);
-        uidisp->draw_text_centered(px, py + 2, 56, 8, UI_COL_MUTED, -1, "[ENTER]");
+        uidisp->draw_text_centered(px, py + 2, 56, 8, UI_COL_MUTED, -1, "[HOME]");
     }
 
     /* Right 2x2 Quick Tiles (uniform 6px gutters): Files, Term, Sys, Set */
@@ -1940,15 +1954,16 @@ static void drawPageInfo(void) {
         const char *k2;
         const char *d2;
     };
-    static const KeyHint hints[4] = {
-        { "HOME",    "Apps",     "VIEWS",   "Back"     },
+    static const KeyHint hints[] = {
+        { "HOME",    "Calc",     "APPS",    "Apps"     },
+        { "VIEWS",   "Back/Last","F1-F6",   "Tabs"     },
         { "SH+ON",   "Off",      "ON++/-",  "Contrast" },
         { "ON+F5",   "Recovery", "ON+F6",   "Reboot"   },
         { "Boot F2", "USB",      "Boot F3", "EDB"      }
     };
 
-    for (int i = 0; i < 4; i++) {
-        int y = 60 + i * 11;
+    for (size_t i = 0; i < sizeof(hints) / sizeof(hints[0]); i++) {
+        int y = 58 + i * 10;
         uidisp->draw_text_raw(12, y, 8, UI_COL_INK, -1, hints[i].k1);
         uidisp->draw_text_raw(60, y, 8, UI_COL_MUTED, -1, hints[i].d1);
         uidisp->draw_text_raw(130, y, 8, UI_COL_INK, -1, hints[i].k2);
@@ -2000,7 +2015,14 @@ static void renderFullUI(void) {
     uidisp->endFrame();
 }
 
-static void switchPage(int newPage) {
+static void clearDesktopModifiers(void) {
+    if (alpha || shift) {
+        alpha = shift = 0;
+        refreshIndicator();
+    }
+}
+
+static void switchPage(int newPage, bool redraw) {
     if (newPage < 0 || newPage >= PAGE_COUNT) return;
 
     if (curPage == PAGE_FILES && newPage != PAGE_FILES) {
@@ -2010,12 +2032,8 @@ static void switchPage(int newPage) {
         clock_edit_mode = false;
         config_flush_if_dirty();
     }
-    if (curPage == PAGE_TERM && newPage != PAGE_TERM) {
-        alpha = 0;
-        shift = 0;
-        refreshIndicator();
-    }
-
+    clearDesktopModifiers();
+    if (curPage != PAGE_APPS) lastDesktopPage = curPage;
     curPage = newPage;
 
     if (curPage == PAGE_FILES) {
@@ -2028,7 +2046,7 @@ static void switchPage(int newPage) {
         setEnsureVisible();
     }
 
-    renderFullUI();
+    if (redraw) renderFullUI();
 }
 
 /* ============================================================================
@@ -2191,11 +2209,25 @@ static void handleTermKey(uint32_t key) {
             if (term_hist_pos >= 0 && term_hist_pos + 1 < term_hist_count) term_hist_pos++;
             else term_hist_pos = -1;
         }
-        while (console->cmd_len > 0U) {
-            console->handleInput("\b");
-        }
+        console->clearInput();
         if (term_hist_pos >= 0 && term_hist_pos < term_hist_count) {
             console->handleInput(term_hist[term_hist_pos]);
+        }
+        return;
+    }
+
+    /* Unshifted ON or SHIFT+BACKSPACE clears current command line */
+    if (key == KEY_ON || (key == KEY_BACKSPACE && shift != 0)) {
+        if (shift != 0) {
+            shift = 0;
+            refreshIndicator();
+        }
+        console->clearInput();
+        return;
+    }
+    if (key == KEY_LEFT) {
+        if (console->cmd_len > 0U) {
+            console->handleInput("\b");
         }
         return;
     }
@@ -2220,8 +2252,8 @@ static void handleTermKey(uint32_t key) {
     switch (key) {
         K(KEY_0, "0", "@", "\"", "\"")
         K(KEY_1, "1", "$", "X", "x")
-        K(KEY_2, "2", "2", "Y", "y")
-        K(KEY_3, "3", "3", "Z", "z")
+        K(KEY_2, "2", "?", "Y", "y")
+        K(KEY_3, "3", "%", "Z", "z")
         K(KEY_4, "4", "#", "T", "t")
         K(KEY_5, "5", "[", "U", "u")
         K(KEY_6, "6", "]", "V", "v")
@@ -2242,7 +2274,7 @@ static void handleTermKey(uint32_t key) {
         K(KEY_XY, "^", "^", "K", "k")
         K(KEY_LEFTBRACKET, "(", "<", "L", "l")
         K(KEY_RIGHTBRACKET, ")", ">", "M", "m")
-        K(KEY_DIVISION, "/", "/", "N", "n")
+        K(KEY_DIVISION, "/", "\\", "N", "n")
         K(KEY_COMMA, ",", "`", "O", "o")
         K(KEY_MULTIPLICATION, "*", "!", "S", "s")
         K(KEY_SUBTRACTION, "-", "-", "W", "w")
@@ -2291,19 +2323,19 @@ static void keyMsg(uint32_t key, int state) {
         return;
     }
 
-    /* Global HOME shortcut: always exit sub-modes and jump to Apps */
     if (is_trig && key == KEY_HOME) {
+        launchCalc();
+        return;
+    }
+    if (is_trig && key == KEY_APPS) {
         home_sel = 0;
-        if (curPage == PAGE_FILES && viewer_active) {
-            closeFileViewer();
-        }
-        clock_edit_mode = false;
         switchPage(PAGE_APPS);
         return;
     }
 
-    /* Global VIEWS shortcut: contextual Back / Up / Home */
+    /* VIEWS backs out one level. On Apps it reopens the last desktop tab. */
     if (is_trig && key == KEY_VIEWS) {
+        clearDesktopModifiers();
         if (curPage == PAGE_FILES && viewer_active) {
             closeFileViewer();
             renderFullUI();
@@ -2321,9 +2353,7 @@ static void keyMsg(uint32_t key, int state) {
             renderFullUI();
             return;
         }
-        if (curPage != PAGE_APPS) {
-            switchPage(PAGE_APPS);
-        }
+        switchPage(curPage == PAGE_APPS ? lastDesktopPage : PAGE_APPS);
         return;
     }
 
@@ -2767,6 +2797,8 @@ void UI_Task(void *arg) {
     }
 
     if (!rendered) {
+        /* Do not dispatch the boot bypass key as a desktop shortcut. */
+        drainKeyFifo();
         renderFullUI();
     }
     UI_keyScanner(NULL);

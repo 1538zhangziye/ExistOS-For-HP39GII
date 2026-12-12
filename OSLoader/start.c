@@ -148,6 +148,14 @@ void __attribute__((target("thumb"))) printTaskList(void)
     printf("Flash IO_Erases:%lu\n", (unsigned long)g_mtd_erase_cnt);
     printf("Flash ECC Count:%lu\n", (unsigned long)g_mtd_ecc_cnt);
     printf("Flash ECC FATAL:%lu\n", (unsigned long)g_mtd_ecc_fatal_cnt);
+    uint32_t bo_d = 0U, bo_io = 0U, bo_a = 0U, bo_b = 0U;
+    portPowerGetBrownoutCounts(&bo_d, &bo_io, &bo_a, &bo_b);
+    printf("PWR Prof:%u VDDD:%lu mV Floor:%lu BO(D/I/A/B):%lu/%lu/%lu/%lu\n",
+           (unsigned int)portPowerGetProfile(),
+           (unsigned long)portPowerGetVdddTargetMv(),
+           (unsigned long)clkctrl_get_effective_floor(),
+           (unsigned long)bo_d, (unsigned long)bo_io,
+           (unsigned long)bo_a, (unsigned long)bo_b);
     printf("Batt Charge:%u\n", (unsigned int)HW_POWER_STS.B.CHRGSTS);
     printf("PWD_BATTCHRG:%u\n", (unsigned int)HW_POWER_CHARGE.B.PWD_BATTCHRG);
     printf("USB Maint:%u MSC:%lu\n", (unsigned int)usb_maintenance_enabled(), (unsigned long)g_MSC_Configuration);
@@ -820,11 +828,30 @@ static void __attribute__((target("thumb"))) flush_usb_log_once(void)
 static void __attribute__((target("thumb"))) battery_mon_step(bool verbose_log)
 {
     static int last_bat_ind = -1;
+    static uint8_t low_batt_shutdown_streak = 0U;
 
+    /* Always trigger a fresh LRADC ch 7 sample so HW_POWER_BATTMONITOR.BATT_VAL
+     * stays live on battery-only power (keeps EN_BATADJ and DVFS accurate). */
+    (void)portLRADCConvCh(7, 2);
     uint32_t batt_voltage = portGetBatterVoltage_mv();
     int32_t ch4 = (int32_t)portLRADCConvCh(4, 5);
     int32_t ch3 = (int32_t)portLRADCConvCh(3, 5);
     int32_t coreTemp = ((ch4 - ch3) * 253 - 273150) / 1000;
+
+    if (portPowerUpdateForBattery(batt_voltage)) {
+        update_cpu_freq();
+    }
+
+    bool has_5v = (HW_POWER_STS.B.VDD5V_GT_VDDIO != 0U) &&
+                  (HW_POWER_STS.B.VDD5V_FAULT == 0U);
+    if (!has_5v && (batt_voltage >= 400U) && (batt_voltage < 880U)) {
+        low_batt_shutdown_streak++;
+        if (low_batt_shutdown_streak >= 3U) {
+            portBoardPowerOff();
+        }
+    } else {
+        low_batt_shutdown_streak = 0U;
+    }
 
     extern bool g_chargeEnable;
 #if CONFIG_ENABLE_USB_CHARGING
@@ -897,24 +924,30 @@ void __attribute__((target("thumb"))) vMainThread_thumb_entry(void *pvParameters
     }
 
     setHCLKDivider(2);
-    setCPUDivider(CPU_DIVIDE_NORMAL);
     update_cpu_freq();
 
     printf("FTL Code:%ld\n", (long)(int32_t)g_FTL_status);
 
-    (void)portLRADCConvCh(7, 1);
+    (void)portLRADCConvCh(7, 2);
 
     vTaskDelay(pdMS_TO_TICKS(1000));
 
-    /* Keep charger disabled via safe HAL helper without disturbing battery-only DC-DC power rails */
+    /* Keep charger disabled via safe HAL helper without disturbing battery-only DC-DC power rails.
+     * Release boot clock floor only after LCD charge pump + FTL + System init have settled. */
     portChargeEnable(false);
+    portPowerCompleteBoot();
     battery_mon_step(false);
+    update_cpu_freq();
 
     uint32_t tick100 = 0U;
 
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(100));
         tick100++;
+
+        if (portPowerService100ms()) {
+            update_cpu_freq();
+        }
 
         if ((tick100 % 2U) == 0U) {
             flush_usb_log_once();

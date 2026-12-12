@@ -6898,12 +6898,12 @@ namespace giac {
         g._SYMBptr->feuille._VECTptr->size()==2){
       const gen & base=g._SYMBptr->feuille._VECTptr->front();
       const gen & exp=g._SYMBptr->feuille._VECTptr->back();
-      if (base.type==_INT_ && base.val>1 &&
+      if (base.type==_INT_ && !base.subtype && base.val>1 &&
           exp.type==_FRAC && exp._FRACptr->num==1 && exp._FRACptr->den==2)
         return base.val;
     }
     if (g._SYMBptr->sommet==at_sqrt && g._SYMBptr->feuille.type==_INT_ &&
-        g._SYMBptr->feuille.val>1)
+        !g._SYMBptr->feuille.subtype && g._SYMBptr->feuille.val>1)
       return g._SYMBptr->feuille.val;
     return 0;
   }
@@ -7206,6 +7206,8 @@ namespace giac {
 		linear_combination(pivot,M[ltemp],-M[ltemp][pivotcol],M[l],bareiss,invbareiss,M[ltemp],eps,0);
 	      else { // M[ltemp]=M[ltemp]-rdiv(M[ltemp][pivotcol],pivot)*M[l];
 		gen factor_gj=rdiv(M[ltemp][pivotcol],pivot,contextptr);
+		if (is_undef(factor_gj) || ctrl_c || interrupted)
+		  return 0;
 		if (!is_exactly_zero(factor_gj)){
 		  linear_combination(plus_one,M[ltemp],-factor_gj,M[l],plus_one,plus_one,M[ltemp],eps,0);
 		  if (!convert_internal && !num_mat)
@@ -7520,7 +7522,7 @@ namespace giac {
             vecteur v=*res[ii]._VECTptr;
             if (rref_is_zero_pivot(v[ii],true,contextptr)) return 0;
             gen pivv=v[ii];
-            gen tmp=new ref_vecteur(v.begin()+sz,v.end());
+            gen tmp(vecteur(v.begin()+sz,v.end()));
             divvecteur(*tmp._VECTptr,pivv,*tmp._VECTptr);
             vecteur & w=*tmp._VECTptr;
             for (size_t jj=0;jj<w.size();++jj){
@@ -11080,28 +11082,80 @@ namespace giac {
     return true;
   }
 #ifdef HP39
+  static bool parse_small_rref_rat(const gen &g,int &num_out,int &den_out){
+    if (g.type==_INT_ && !g.subtype){
+      if (g.val==INT32_MIN) return false;
+      num_out=g.val; den_out=1;
+      return true;
+    }
+    if (g.type==_FRAC && g._FRACptr->num.type==_INT_ && !g._FRACptr->num.subtype &&
+        g._FRACptr->den.type==_INT_ && !g._FRACptr->den.subtype &&
+        g._FRACptr->den.val>0 && g._FRACptr->num.val!=INT32_MIN){
+      num_out=g._FRACptr->num.val; den_out=g._FRACptr->den.val;
+      return true;
+    }
+    if (g.is_symb_of_sommet(at_inv) && g._SYMBptr->feuille.type==_INT_ &&
+        !g._SYMBptr->feuille.subtype && g._SYMBptr->feuille.val!=0 &&
+        g._SYMBptr->feuille.val!=INT32_MIN){
+      int d=g._SYMBptr->feuille.val;
+      num_out=(d<0)?-1:1; den_out=(d<0)?-d:d;
+      return true;
+    }
+    return false;
+  }
+
+  static bool parse_small_rref_cell(const gen &g_in,int &num_out,int &den_out,int &root_out){
+    const gen *v=&g_in;
+    int sign=1;
+    while (v->is_symb_of_sommet(at_neg)){
+      sign=-sign;
+      v=&v->_SYMBptr->feuille;
+    }
+    int n=0,d=1;
+    if (parse_small_rref_rat(*v,n,d)){
+      num_out=sign*n; den_out=d; root_out=1;
+      return true;
+    }
+    int r=extract_int_sqrt_radicand(*v);
+    if (r){
+      num_out=sign; den_out=1; root_out=r;
+      return true;
+    }
+    if (!v->is_symb_of_sommet(at_prod) || v->_SYMBptr->feuille.type!=_VECT)
+      return false;
+    // Giac flattens 3*sqrt(2)/4 to [3,sqrt(2),inv(4)]. Accept either
+    // order and at most one radical. Keep the scalar products bounded.
+    const vecteur &factors=*v->_SYMBptr->feuille._VECTptr;
+    if (factors.size()<2 || factors.size()>3) return false;
+    num_out=sign; den_out=1; root_out=1;
+    for (size_t i=0;i<factors.size();++i){
+      const gen &f=factors[i];
+      if (parse_small_rref_rat(f,n,d)){
+        const int64_t num=int64_t(num_out)*n,den=int64_t(den_out)*d;
+        if (num< -INT32_MAX || num>INT32_MAX || den>INT32_MAX) return false;
+        num_out=int(num); den_out=int(den);
+      } else {
+        if (root_out!=1 || !(r=extract_int_sqrt_radicand(f))) return false;
+        root_out=r;
+      }
+    }
+    return true;
+  }
+
   // Keep the bounded scratch frame off the stack during general Giac fallback.
   static __attribute__((noinline)) bool try_small_rref(const matrice &a,matrice &out,GIAC_CONTEXT){
     const int rows=int(a.size()),cols=int(a.front()._VECTptr->size());
-    if (rows>small_rref::max_rows || cols>small_rref::max_cols) return false;
+    if (rows<=0 || cols<=0 || rows>small_rref::max_rows || cols>small_rref::max_cols) return false;
     small_rref work;
     work.init();
     for (int i=0;i<rows;++i){
       const vecteur &row=*a[i]._VECTptr;
+      small_rref::cell cells[small_rref::max_cols];
       for (int j=0;j<cols;++j){
-        const gen *v=&row[j];
-        int coeff=1,root=1;
-        if (v->type==_INT_ && !v->subtype) coeff=v->val;
-        else {
-          if (v->is_symb_of_sommet(at_neg)){
-            coeff=-1;
-            v=&v->_SYMBptr->feuille;
-          }
-          root=extract_int_sqrt_radicand(*v);
-          if (!root) return false;
-        }
-        if (!work.set(i,j,coeff,root)) return false;
+        small_rref::cell &c=cells[j];
+        if (!parse_small_rref_cell(row[j],c.num,c.den,c.root)) return false;
       }
+      if (!work.set_row(i,cols,cells)) return false;
     }
     if (!work.solve(rows,cols,[](){ control_c(); return ctrl_c || interrupted; }))
       return false;
@@ -11129,6 +11183,7 @@ namespace giac {
       }
       out.push_back(row);
     }
+    if (ctrl_c || interrupted) return false;
     return true;
   }
 #endif
@@ -11177,8 +11232,9 @@ namespace giac {
 #endif
         if (ctrl_c || interrupted) return gensizeerr(gettext("Interrupted"));
         if (row[j].type==_SYMB || row[j].type==_FRAC || row[j].type==_MOD){
-          bool has_sym=!lidnt(row[j]).empty();
-          if (has_sym || count_alg_vars(row[j])<=3){
+          // lvar treats sqrt(x) as one atom. Only scan for nested
+          // identifiers when the algebraic count would change the choice.
+          if (count_alg_vars(row[j])<=3 || !lidnt(row[j]).empty()){
             gen rn=ratnormal(row[j],contextptr);
             if (!is_undef(rn)) row[j]=rn;
           } else if (taille(row[j],128)<128){

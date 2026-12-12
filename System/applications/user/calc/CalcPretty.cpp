@@ -7,8 +7,8 @@
 namespace {
 
 static const int PRETTY_MAX_NODES = 192;
-static const int PRETTY_MAX_PARSE_DEPTH = 16;
-static const int PRETTY_MAX_LAYOUT_DEPTH = 16;
+static const int PRETTY_MAX_PARSE_DEPTH = 12;
+static const int PRETTY_MAX_LAYOUT_DEPTH = 12;
 static const int PRETTY_MATRIX_COLUMNS = 8;
 
 enum NodeKind : uint8_t {
@@ -1257,31 +1257,9 @@ struct PrettyCtx {
             break;
         }
 
-        case NK_MATRIX: {
-            int col_w[PRETTY_MATRIX_COLUMNS] = {0};
-            int ncols = 0, tot_h = 0, nrows = 0;
-            for (int r = nd.a; r >= 0; r = nodes[r].next) {
-                int rh = 0, ci = 0;
-                for (int e = nodes[r].a; e >= 0; e = nodes[e].next, ci++) {
-                    measure(e, true);
-                    if (nodes[e].w > col_w[ci]) col_w[ci] = nodes[e].w;
-                    if (nodes[e].h > rh) rh = nodes[e].h;
-                }
-                if (ci > ncols) ncols = ci;
-                tot_h += rh;
-                nrows++;
-            }
-            if (nrows > 1) tot_h += (nrows - 1) * (nrows >= 3 ? 2 : 3);
-            int tot_w = 10;
-            for (int ci = 0; ci < ncols; ci++) {
-                if (ci > 0) tot_w += 6;
-                tot_w += col_w[ci];
-            }
-            nd.w = (int16_t)tot_w;
-            nd.h = (int16_t)(tot_h + ((nrows >= 3) ? 2 : 4));
-            nd.base = (int16_t)(nd.h / 2 + 3);
+        case NK_MATRIX:
+            measureMatrix(id);
             break;
-        }
 
         case NK_INT: {
             measure(nd.a, small);
@@ -1377,16 +1355,18 @@ struct PrettyCtx {
         case NK_DIFF: {
             measure(nd.a, small);
             measure(nd.b, true);
-            int ord_w = 0, ord_h = 0;
+            int ord_w = 0, ord_h = 0, ord_base = 0;
             if (nd.c >= 0) {
                 measure(nd.c, true);
                 ord_w = nodes[nd.c].w;
                 ord_h = nodes[nd.c].h;
+                ord_base = nodes[nd.c].base;
             }
+            int ord_above = (nd.c >= 0 && ord_base > 4) ? (ord_base - 4) : ((ord_h > 0) ? 2 : 0);
             int num_w = 6 + ord_w;
-            int num_h = 8 + ((ord_h > 0) ? 2 : 0);
+            int num_h = 8 + ord_above;
             int den_w = 6 + nodes[nd.b].w + ord_w;
-            int den_h = nodes[nd.b].h + ((ord_h > 0) ? 2 : 0);
+            int den_h = nodes[nd.b].h + ord_above;
             int frac_w = ((num_w > den_w) ? num_w : den_w) + 4;
             int bar_above_base = small ? 3 : 4;
             int frac_base = num_h + 2 + bar_above_base;
@@ -1548,6 +1528,65 @@ struct PrettyCtx {
             disp->draw_hline(x, x1, y1, col);
             disp->draw_point((uint32_t)x1, (uint32_t)(y1 - 1), col);
         }
+    }
+
+    __attribute__((noinline)) void measureMatrix(int id) {
+        PrettyNode &nd = nodes[id];
+        int col_w[PRETTY_MATRIX_COLUMNS] = {0};
+        int ncols = 0, tot_h = 0, nrows = 0;
+        for (int r = nd.a; r >= 0; r = nodes[r].next) {
+            int rh = 0, ci = 0;
+            for (int e = nodes[r].a; e >= 0; e = nodes[e].next, ci++) {
+                measure(e, true);
+                if (ci < PRETTY_MATRIX_COLUMNS && nodes[e].w > col_w[ci]) col_w[ci] = nodes[e].w;
+                if (nodes[e].h > rh) rh = nodes[e].h;
+            }
+            if (ci > ncols) ncols = ci;
+            tot_h += rh;
+            nrows++;
+        }
+        if (ncols > PRETTY_MATRIX_COLUMNS) ncols = PRETTY_MATRIX_COLUMNS;
+        if (nrows > 1) tot_h += (nrows - 1) * (nrows >= 3 ? 2 : 3);
+        int tot_w = 10;
+        for (int ci = 0; ci < ncols; ci++) {
+            if (ci > 0) tot_w += 6;
+            tot_w += col_w[ci];
+        }
+        nd.w = (int16_t)tot_w;
+        nd.h = (int16_t)(tot_h + ((nrows >= 3) ? 2 : 4));
+        nd.base = (int16_t)(nd.h / 2 + 3);
+    }
+
+    __attribute__((noinline)) void drawMatrix(UI_Display *disp, int id, int x, int top_y, uint8_t col) const {
+        const PrettyNode &nd = nodes[id];
+        int col_w[PRETTY_MATRIX_COLUMNS] = {0};
+        int nrows = 0;
+        for (int r = nd.a; r >= 0; r = nodes[r].next, nrows++) {
+            int ci = 0;
+            for (int e = nodes[r].a; e >= 0; e = nodes[e].next, ci++) {
+                if (ci < PRETTY_MATRIX_COLUMNS && nodes[e].w > col_w[ci]) col_w[ci] = nodes[e].w;
+            }
+        }
+        int row_gap = (nrows >= 3) ? 2 : 3;
+        drawBracket(disp, x, top_y, nd.h, false, col);
+        int ry = top_y + ((nrows >= 3) ? 1 : 2);
+        for (int r = nd.a; r >= 0; r = nodes[r].next) {
+            int rh = 0, rbase = 0;
+            for (int e = nodes[r].a; e >= 0; e = nodes[e].next) {
+                if (nodes[e].h > rh) rh = nodes[e].h;
+                if (nodes[e].base > rbase) rbase = nodes[e].base;
+            }
+            int cx = x + 5;
+            int ci = 0;
+            for (int e = nodes[r].a; e >= 0; e = nodes[e].next, ci++) {
+                int cw = (ci < PRETTY_MATRIX_COLUMNS) ? col_w[ci] : nodes[e].w;
+                int ex = cx + (cw - nodes[e].w) / 2;
+                draw(disp, e, ex, ry + rbase, true, col);
+                cx += cw + 6;
+            }
+            ry += rh + row_gap;
+        }
+        drawBracket(disp, x + nd.w - 3, top_y, nd.h, true, col);
     }
 
     void draw(UI_Display *disp, int id, int x, int baseline_y, bool small, uint8_t col) const {
@@ -1753,36 +1792,9 @@ struct PrettyCtx {
             break;
         }
 
-        case NK_MATRIX: {
-            int col_w[PRETTY_MATRIX_COLUMNS] = {0};
-            int nrows = 0;
-            for (int r = nd.a; r >= 0; r = nodes[r].next, nrows++) {
-                int ci = 0;
-                for (int e = nodes[r].a; e >= 0; e = nodes[e].next, ci++) {
-                    if (nodes[e].w > col_w[ci]) col_w[ci] = nodes[e].w;
-                }
-            }
-            int row_gap = (nrows >= 3) ? 2 : 3;
-            drawBracket(disp, x, top_y, nd.h, false, col);
-            int ry = top_y + ((nrows >= 3) ? 1 : 2);
-            for (int r = nd.a; r >= 0; r = nodes[r].next) {
-                int rh = 0, rbase = 0;
-                for (int e = nodes[r].a; e >= 0; e = nodes[e].next) {
-                    if (nodes[e].h > rh) rh = nodes[e].h;
-                    if (nodes[e].base > rbase) rbase = nodes[e].base;
-                }
-                int cx = x + 5;
-                int ci = 0;
-                for (int e = nodes[r].a; e >= 0; e = nodes[e].next, ci++) {
-                    int ex = cx + (col_w[ci] - nodes[e].w) / 2;
-                    draw(disp, e, ex, ry + rbase, true, col);
-                    cx += col_w[ci] + 6;
-                }
-                ry += rh + row_gap;
-            }
-            drawBracket(disp, x + nd.w - 3, top_y, nd.h, true, col);
+        case NK_MATRIX:
+            drawMatrix(disp, id, x, top_y, col);
             break;
-        }
 
         case NK_INT: {
             int int_y0 = top_y;
@@ -1876,15 +1888,16 @@ struct PrettyCtx {
         case NK_DIFF: {
             int ord_w = (nd.c >= 0) ? nodes[nd.c].w : 0;
             int ord_h = (nd.c >= 0) ? nodes[nd.c].h : 0;
+            int ord_base = (nd.c >= 0) ? nodes[nd.c].base : 0;
+            int ord_above = (nd.c >= 0 && ord_base > 4) ? (ord_base - 4) : ((ord_h > 0) ? 2 : 0);
             int num_w = 6 + ord_w;
-            int num_h = 8 + ((ord_h > 0) ? 2 : 0);
             int den_w = 6 + nodes[nd.b].w + ord_w;
             int frac_w = ((num_w > den_w) ? num_w : den_w) + 4;
             int bar_y = baseline_y - (small ? 3 : 4);
 
             /* Numerator: d or d^n */
             int nx = x + (frac_w - num_w) / 2;
-            int n_base = bar_y - 2 - (num_h - 6);
+            int n_base = bar_y - 4;
             disp->draw_char_ascii(nx, n_base - 6, 'd', 8, col, -1);
             if (nd.c >= 0) {
                 draw(disp, nd.c, nx + 6, n_base - 2, true, col);
@@ -1893,7 +1906,7 @@ struct PrettyCtx {
             disp->draw_hline(x + 1, x + frac_w - 2, bar_y, col);
             /* Denominator: dx or dx^n */
             int dx = x + (frac_w - den_w) / 2;
-            int d_base = bar_y + 3 + nodes[nd.b].base + ((ord_h > 0) ? 2 : 0);
+            int d_base = bar_y + 3 + nodes[nd.b].base + ord_above;
             disp->draw_char_ascii(dx, d_base - 6, 'd', 8, col, -1);
             draw(disp, nd.b, dx + 6, d_base, true, col);
             if (nd.c >= 0) {
@@ -1962,24 +1975,66 @@ static void releasePrettyCtx(PrettyCtx *ctx, bool owned) {
     }
 }
 
-static bool hasTokenWithBoundary(const char *expr, const char *tok, bool check_end_boundary) {
-    const size_t tlen = strlen(tok);
-    if (tlen == 0U) return false;
-    for (const char *p = expr; (p = strstr(p, tok)) != NULL; p += tlen) {
-        bool start_ok = (p == expr) || !(isalnum((unsigned char)p[-1]) || p[-1] == '_');
-        if (!start_ok) continue;
-        if (!check_end_boundary) return true;
-        char after = p[tlen];
-        if (!(isalnum((unsigned char)after) || after == '_')) return true;
+static bool matchIdentInList(const char *tok, size_t len,
+                             const char *const *list, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        if (strncmp(tok, list[i], len) == 0 && list[i][len] == '\0') {
+            return true;
+        }
     }
     return false;
+}
+
+static __attribute__((noinline)) void
+renderPrettyPlainFallback(UI_Display *disp, const char *expr,
+                          int vx, int vy, int vw, int vh,
+                          int pan_x, CalcPrettyAlign align,
+                          bool small_root, uint8_t fg, bool clipped_only,
+                          CalcPrettyBounds *out_bounds) {
+    uint8_t fsz = small_root ? 8 : 12;
+    char plain[256];
+    calcFormatPlainDisplay(expr, plain, sizeof(plain));
+    if (clipped_only) {
+        disp->setClip(vx, vy, vx + vw - 1, vy + vh - 1);
+        disp->draw_text_clipped(vx + 2, vy + (vh - (int)fsz) / 2, vw - 4, fsz, fg, -1, plain);
+        disp->resetClip();
+        return;
+    }
+    int tw = disp->measure_text_px(plain, fsz);
+    if (out_bounds != NULL) {
+        out_bounds->width = tw;
+        out_bounds->height = (int)fsz;
+        out_bounds->baseline = small_root ? 6 : 9;
+        out_bounds->ok = false;
+    }
+    int draw_x = vx - pan_x;
+    if (tw <= vw) {
+        if (align == PRETTY_ALIGN_CENTER) draw_x = vx + (vw - tw) / 2;
+        else if (align == PRETTY_ALIGN_RIGHT) draw_x = vx + vw - tw;
+        else draw_x = vx;
+    } else if (align == PRETTY_ALIGN_CENTER) {
+        draw_x = vx + 4 - pan_x;
+    }
+    disp->draw_text_raw(draw_x, vy + (vh - (int)fsz) / 2, fsz, fg, -1, plain);
 }
 
 } /* namespace */
 
 bool calcPrettyHasRichMath(const char *expr) {
     if (expr == NULL || expr[0] == '\0') return false;
-    for (const char *p = expr; *p != '\0'; p++) {
+    static const char *const kWordSyms[] = {
+        "oo", "pi", "infinity", "theta", "alpha", "beta", "gamma",
+        "delta", "Delta", "lambda", "mu", "sigma", "omega"
+    };
+    static const char *const kBracketTags[] = { "list", "matrix", "set" };
+    static const char *const kFuncTags[] = {
+        "sqrt", "surd", "root", "NTHROOT", "abs", "exp",
+        "int", "integrate", "sum", "product", "prod",
+        "limit", "diff", "derive", "comb", "binomial",
+        "log10", "logb", "polar_complex"
+    };
+
+    for (const char *p = expr; *p != '\0'; ) {
         unsigned char c = (unsigned char)*p;
         if (c == '/' || c == '^' || c == '!' || c == '\'' || c == '{' || c >= 0x80U) {
             return true;
@@ -1990,23 +2045,26 @@ bool calcPrettyHasRichMath(const char *expr) {
         if (c == '+' && p[1] == '-') return true;
         if (c == '-' && p[1] == '>') return true;
         if (c == '|' && p[1] == '_') return true;
-    }
-    if (hasTokenWithBoundary(expr, "oo", true) ||
-        hasTokenWithBoundary(expr, "list[", false) ||
-        hasTokenWithBoundary(expr, "matrix[", false) ||
-        hasTokenWithBoundary(expr, "set[", false) ||
-        hasTokenWithBoundary(expr, "polar_complex(", false)) {
-        return true;
-    }
-    static const char *const kRichTokens[] = {
-        "sqrt(", "surd(", "root(", "NTHROOT(", "abs(", "exp(",
-        "int(", "integrate(", "sum(", "product(", "prod(",
-        "limit(", "diff(", "derive(", "comb(", "binomial(",
-        "log10(", "logb(", "pi", "infinity", "theta", "alpha",
-        "beta", "gamma", "delta", "Delta", "lambda", "sigma", "omega"
-    };
-    for (size_t i = 0; i < sizeof(kRichTokens) / sizeof(kRichTokens[0]); i++) {
-        if (strstr(expr, kRichTokens[i]) != NULL) return true;
+
+        if (isalpha(c) || c == '_') {
+            const char *start = p++;
+            while (isalnum((unsigned char)*p) || *p == '_') p++;
+            size_t len = (size_t)(p - start);
+            if (*p == '(') {
+                if (matchIdentInList(start, len, kFuncTags, sizeof(kFuncTags) / sizeof(kFuncTags[0]))) {
+                    return true;
+                }
+            } else if (*p == '[') {
+                if (matchIdentInList(start, len, kBracketTags, sizeof(kBracketTags) / sizeof(kBracketTags[0]))) {
+                    return true;
+                }
+            }
+            if (matchIdentInList(start, len, kWordSyms, sizeof(kWordSyms) / sizeof(kWordSyms[0]))) {
+                return true;
+            }
+            continue;
+        }
+        p++;
     }
     return false;
 }
@@ -2050,15 +2108,11 @@ void calcPrettyRenderEx(UI_Display *disp, const char *expr,
         return;
     }
 
-    uint8_t fsz = small_root ? 8 : 12;
     bool owned = false;
     PrettyCtx *ctx = acquirePrettyCtx(&owned);
     if (ctx == NULL) {
-        char plain[256];
-        calcFormatPlainDisplay(expr, plain, sizeof(plain));
-        disp->setClip(vx, vy, vx + vw - 1, vy + vh - 1);
-        disp->draw_text_clipped(vx + 2, vy + (vh - (int)fsz) / 2, vw - 4, fsz, fg, -1, plain);
-        disp->resetClip();
+        renderPrettyPlainFallback(disp, expr, vx, vy, vw, vh, pan_x, align,
+                                  small_root, fg, true, out_bounds);
         return;
     }
 
@@ -2086,24 +2140,8 @@ void calcPrettyRenderEx(UI_Display *disp, const char *expr,
         int draw_top = (rh <= vh) ? (vy + (vh - rh) / 2) : (vy + 2 - pan_y);
         ctx->draw(disp, root, draw_x, draw_top + rb, small_root, fg);
     } else {
-        char plain[256];
-        calcFormatPlainDisplay(expr, plain, sizeof(plain));
-        int tw = disp->measure_text_px(plain, fsz);
-        if (out_bounds != NULL) {
-            out_bounds->width = tw;
-            out_bounds->height = (int)fsz;
-            out_bounds->baseline = small_root ? 6 : 9;
-            out_bounds->ok = false;
-        }
-        int draw_x = vx - pan_x;
-        if (tw <= vw) {
-            if (align == PRETTY_ALIGN_CENTER) draw_x = vx + (vw - tw) / 2;
-            else if (align == PRETTY_ALIGN_RIGHT) draw_x = vx + vw - tw;
-            else draw_x = vx;
-        } else if (align == PRETTY_ALIGN_CENTER) {
-            draw_x = vx + 4 - pan_x;
-        }
-        disp->draw_text_raw(draw_x, vy + (vh - (int)fsz) / 2, fsz, fg, -1, plain);
+        renderPrettyPlainFallback(disp, expr, vx, vy, vw, vh, pan_x, align,
+                                  small_root, fg, false, out_bounds);
     }
 
     disp->resetClip();

@@ -9,6 +9,8 @@ uint32_t g_mem_comp_rate[16], g_mem_comp_rate_ptr;
 static jmp_buf done;
 static pageFaultInfo_t pending;
 static unsigned reads, invalidations, allocs, writes;
+static uint32_t watched_va;
+static unsigned watched_clean, watched_invalidate;
 static uint8_t sector[2048];
 static uint32_t access_mode;
 static uint8_t *mapped;
@@ -74,8 +76,15 @@ void mmu_unmap_all_vm(void) {}
 void mmu_clean_invalidate_dcache_all(void) {}
 void mmu_invalidate_icache(void) {}
 void mmu_invalidate_icache_range(uint32_t va, uint32_t len) {}
-void mmu_clean_invalidated_dcache(uint32_t va, uint32_t len) {}
-void mmu_invalidate_dcache(uint32_t va, uint32_t len) { ++invalidations; }
+void mmu_clean_invalidated_dcache(uint32_t va, uint32_t len)
+{
+    if (va == watched_va) ++watched_clean;
+}
+void mmu_invalidate_dcache(uint32_t va, uint32_t len)
+{
+    if (va == watched_va) ++watched_invalidate;
+    ++invalidations;
+}
 void mmu_drain_buffer(void) {}
 void mmu_unmap_page(uint32_t va) {}
 void mmu_invalidate_tlb_mva(uint32_t va) {}
@@ -126,12 +135,24 @@ static void rewrite_under_pressure(void)
     }
 }
 
+static void pool_bounds(void)
+{
+    _Alignas(16) static uint8_t pool[4096 + 32];
+    for (size_t n = 4096; n < 4096 + 16; ++n) {
+        memset(pool, 0, n);
+        memset(pool + n, 0xa5, sizeof pool - n);
+        assert(init_memory_pool(n, pool) != (size_t)-1);
+        assert(pool[n] == 0xa5);
+        destroy_memory_pool(pool);
+    }
+}
+
 int main(void)
 {
+    pool_bounds();
     assert((uintptr_t)CachePageTotal <= UINT32_MAX);
-    assert(init_memory_pool(sizeof ZRAM, ZRAM) != (size_t)-1);
-    zram_pool_inited = true;
     vmMgr_ReleaseAllPage();
+    assert(zram_pool_inited);
     assert(!mapList_AddPartitionMap(MAP_PART_RAWFLASH, PERM_R, VM_ROM_BASE,
                                     FLASH_SYSTEM_BLOCK * 64U, VM_ROM_SIZE));
     assert(!mapList_AddPartitionMap(MAP_PART_FTL, PERM_R | PERM_W, VM_RAM_BASE, 0, VM_RAM_SIZE));
@@ -172,10 +193,33 @@ int main(void)
     va += ZRAM_COMPRESSED_SIZE + VRAM_PAGE_SIZE;
     assert(*fault(va, FSR_DATA_ACCESS_UNMAP_DAB) == 7);
     memset(fault(va, FSR_DATA_WR_RDONLY), 9, VRAM_PAGE_SIZE);
+    watched_va = va;
     evict(va);
+    assert(watched_clean == 1 && watched_invalidate == 0);
     assert(writes == 1 && sector[1023] == 7 && sector[1024] == 9);
     assert(*fault(va, FSR_DATA_ACCESS_UNMAP_DAB) == 9 && allocs == before);
+    uint8_t *block = tlsf_malloc(32);
+    assert(block);
+    memset(block, 0x42, 32);
+    size_t used = get_used_size(ZRAM);
+    assert(!tlsf_realloc(block, SIZE_MAX));
+    assert(get_used_size(ZRAM) == used && block[0] == 0x42 && block[31] == 0x42);
+    tlsf_free(block);
+    assert(tlsf_malloc(1U << 18) == NULL);
+    assert(tlsf_malloc((size_t)-1) == NULL);
+    assert(tlsf_calloc((size_t)-1, 2U) == NULL);
+    /* The permission fault was queued while this page was resident. */
+    watched_clean = watched_invalidate = 0;
+    evict(va);
+    assert(watched_clean == 0 && watched_invalidate == 1 && writes == 1);
+    assert(*fault(va, FSR_DATA_WR_RDONLY) == 9 && access_mode == AP_READONLY);
+    assert(*fault(va, FSR_DATA_WR_RDONLY) == 9 && access_mode == AP_SYSRW_USRRW);
     rewrite_under_pressure();
+    vmMgr_ReleaseAllPage();
+    assert(get_used_size(ZRAM) == baseline);
+    for (unsigned i = 0; i < ZRAM_MAX_PAGES; ++i)
+        assert(!ZRAMOffset_Tab[i] && !ZRAMSize_Tab[i]);
     mapListInit();
-    puts("PASS VROM sibling/victim/pinning, duplicate fault, ZRAM rewrite/zero, swap, raw page pressure");
+    puts("PASS TLSF bounds, VROM sibling/victim/pinning, duplicate and stale faults, "
+         "clean/dirty eviction, ZRAM rewrite/zero/reset, swap, raw page pressure");
 }

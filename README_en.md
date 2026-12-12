@@ -14,7 +14,7 @@
 - [1. Overview & Hardware Target](#1-overview--hardware-target)
 - [2. Key Improvements & Features](#2-key-improvements--features)
   - [2.1 Native Modern 16-Grayscale CAS Calculator (`Calc`)](#21-native-modern-16-grayscale-cas-calculator-calc)
-  - [2.2 Dual-Function 2D Plotter (`Plot f1/f2`) & Value Table (`NUM`)](#22-dual-function-2d-plotter-plot-f1f2--value-table-num)
+  - [2.2 Four curves, tables and editors](#calc-views)
   - [2.3 Modern Grayscale Desktop & Low-Latency Pipeline](#23-modern-grayscale-desktop--low-latency-pipeline)
   - [2.4 OSLoader Kernel Optimization & Security Hardening](#24-osloader-kernel-optimization--security-hardening)
 - [3. Repository Layout](#3-repository-layout)
@@ -44,7 +44,7 @@ ExistOS is an open-source custom firmware (microkernel OSLoader + FreeRTOS-based
 
 | Subsystem | Hardware Spec | Configuration in This Release |
 | :--- | :--- | :--- |
-| **SoC / CPU** | STMP3770 (ARM926EJ-S @ 432 MHz mild OC) | `VDDD 1475 mV` / `HCLK 216 MHz`; Seg-0 L2 I/D-Cache in OSLoader; ARM `-O2` hot micro-kernels (`tommath`/RTOS/`CalcPretty`/`evalRpnAt`) + compact Thumb `-Os` `giac_cas` |
+| **SoC / CPU** | STMP3770 (ARM926EJ-S @ adaptive 144/288/432 MHz) | Battery-adaptive 3-tier DVFS (`1300/1375/1475 mV`, safe boot clock floor, ISR brownout throttle & safe shutdown); Seg-0 L2 I/D-Cache in OSLoader; ARM `-O2` hot micro-kernels + compact Thumb `-Os` `giac_cas` |
 | **On-Chip SRAM** | 512 KB | 308 KB VM pool + 10 KB L2 VROM cache (`128 KB L1 + 10 KB L2 1 KB Fine VROM + 68 KB VRAM + 112 KB ZRAM`) → **`336 KB` on-chip logical RAM** |
 | **NAND Flash** | 128 MB SLC NAND | Dhara FTL + per-page write readback verify + dual-copy boot metadata + single 2 KB direct GPMI DMA with sibling read-ahead |
 | **Display** | 256 × 127 grayscale LCD | Packed 4bpp 16-level grayscale framebuffer (`16,256 B`) + ST7586S single-window ping-pong async DMA |
@@ -59,21 +59,26 @@ ExistOS is an open-source custom firmware (microkernel OSLoader + FreeRTOS-based
 
 Replaces legacy `System/applications/user/khicas/` and `Libs/libkcasgui.libcpp` with native [CalcEngine](./System/applications/user/calc/CalcEngine.cpp), [CalcApp](./System/applications/user/calc/CalcApp.cpp), [CalcPretty](./System/applications/user/calc/CalcPretty.cpp), [CalcCatalog](./System/applications/user/calc/CalcCatalog.cpp), and [CasStubs](./System/applications/user/calc/CasStubs.cpp) directly driving Giac:
 
-- **Async Instant-On & Anti-Fragmentation**: Pressing `ENTER` on `Calc` (or auto-booting into `Calc`) renders the UI in `<30 ms` while `CalcEval` initializes Giac on a dedicated `28 KB` static stack (`g_cas_stack`). `System/CMakeLists.txt` compiles pruned `giac_cas` and ARM `-O2` `tommath_hp39` directly from source (`HP39` builds `input_parser.cc` with `YYINITDEPTH=200`, cutting `giac_yyparse()`'s stack frame from `40.5 KB` down to `~2.4 KB`).
+- **Async Instant-On & Anti-Fragmentation**: Pressing `ENTER` on `Calc` (or auto-booting into `Calc`) renders the UI while `CalcEval` initializes Giac on a dedicated `28 KB` static stack (`g_cas_stack`). `System/CMakeLists.txt` compiles pruned `giac_cas` and ARM `-O2` `tommath_hp39` directly from source (`HP39` builds `input_parser.cc` with `YYINITDEPTH=200`, cutting `giac_yyparse()`'s stack frame from `40.5 KB` down to `~2.4 KB`).
 - **Root-Cause Source Fixes, Radical `rref` Hardening & Semantics**: Fixed directly in `Libs/src/khicas`: `identificateur.cc` emits `"pi"` instead of UTF-8 `"π"`, `global.cc` defaults `python_compat` to `0` (`false`) for caret `^` power output and calculus `int()`, `gen.cc`/`rpn.cc` serialize polar complex values natively as `polar_complex(r,theta)` while eliminating `delete_ref_vecteur()` buffer leaks, and `vecteur.cc`/`sym2poly.cc`/`alg_ext.cc`/`gausspol.cc`/`modfactor.cc`/`subst.cc`/`poly.h` harden radical `rref` against ≥4-root extension overflow crashes, composite-radicand blowups, and async `ON/C` interrupt hazards. Together with `autosimplify("regroup")`, `wrapAutoSimplify()`, post-eval integral simplification, `formatGiacSafe()`, and `calcNormalizeMathUtf8()`, stored expressions preserve lossless `list[...]`/`set[...]`/`poly1[...]`/`oo` round-trip semantics on `CopyR` and `/calc_vars.txt` reload.
-- **Inline & Full-Screen 2D Natural Math Display**: History cards default to adaptive inline 2D rendering with per-card layout caching (`layout_inner_w`) and scratch `PrettyCtx` reuse (toggleable via `F5:Menu` and persisted in config; tall matrices use tightened `2 px` row gaps and expand card height up to `77 px`), supporting integrals `∫` (bounds + `dx`), sums `∑`, products `∏`, limits `lim`, derivatives `d/dx`, n-th roots, fractions, matrices (unwrapped `matrix[...]`), lists/solve tuples (unwrapped `list[...]`), sets (`set[...]`/`set[ ]` → `{}`), polar `∠`, `oo`/`-oo` (`∞`), subscripts/indexing (`poly1[...]`/`a[0]`), absolute values, `e^u`, binomials, Greek symbols, top-level comma sequences, implicit multiplication, and adaptive parentheses. Any long formula opens in a pan-capable full-screen 2D viewer (`Both` / `Res` / `In`, `<Prev` / `Next>`).
+- **Inline & Full-Screen 2D Natural Math Display**: History cards default to adaptive inline 2D rendering with per-card layout caching (`layout_inner_w`) and scratch `PrettyCtx` reuse (toggleable via `SHIFT+HOME` and persisted in config; tall matrices use tightened `2 px` row gaps and expand card height up to `77 px`), supporting integrals `∫` (bounds + `dx`), sums `∑`, products `∏`, limits `lim`, derivatives `d/dx`, n-th roots, fractions, matrices (unwrapped `matrix[...]`), lists/solve tuples (unwrapped `list[...]`), sets (`set[...]`/`set[ ]` → `{}`), polar `∠`, `oo`/`-oo` (`∞`), subscripts/indexing (`poly1[...]`/`a[0]`), absolute values, `e^u`, binomials, Greek symbols, top-level comma sequences, implicit multiplication, and adaptive parentheses. Any long formula opens in a pan-capable full-screen 2D viewer (`Both` / `Res` / `In`, `<Prev` / `Next>`).
 - **125-Command Searchable CAS Catalog (`MATH`)**: Organized into 8 categories (`All`, `Calc`, `Alg`, `Solve`, `Mat`, `Trig`, `Num`, `Stat`) with instant prefix-first letter filtering (no `ALPHA` toggle needed) and cursor-positioned template insertion.
 - **Persistent Variables & History (`VARS`)**: When you exit Calc, it alternates history saves between `/calc_history.txt` and `/calc_history.bak` and variable saves between `/calc_vars.txt` and `/calc_vars.bak`. Calc loads the latest valid snapshot. Press `ON/C` during evaluation to interrupt Giac. The editor supports bracket completion and automatic `ans` chaining within the current CAS session.
 
-Default exact `rref` uses a bounded elimination routine for matrices up to 5×6 with integers and simple square roots. Unsupported inputs and arithmetic overflow fall back to Giac. Implicit plots redraw in the background and can be cancelled with `ON/C`. This build passed ARM emulation and awaits device testing. See the [test results and limitations](HANDOFF.md#27-2026-12-12-性能复核与回归).
+Default exact `rref` uses a bounded elimination routine for matrices up to 5×6 with integers, fractions and simple square roots with rational coefficients. Unsupported inputs and arithmetic overflow fall back to Giac. Implicit plots redraw in the background and can be cancelled with `ON/C`. This build passed ARM emulation and awaits device testing. See the [test results and limitations](HANDOFF.md#27-2026-12-12-性能复核与回归).
+
+Snapshots hold up to 24 small variables in 4 KiB. Values longer than 96 printed bytes or over the expression-size limit are skipped. Restore only trusted copies because Giac evaluates saved expressions when loading them.
 
 History retains up to 255 bytes per result. Copying a result that exceeds the editor’s remaining capacity leaves the input unchanged. The editor holds 191 bytes. Use `ans` for the last valid result. VARS shows names longer than 23 bytes with an ellipsis and blocks insertion or deletion by the shortened name.
 
-### 2.2 Dual-Function 2D Plotter (`Plot f1/f2`) & Value Table (`NUM`)
+<a id="calc-views"></a>
 
-- **Explicit Curves & General Equations**: Plot explicit `y=f(x)` (`f1` solid, `f2` dashed) alongside general/implicit equations `F(x,y)=G(x,y)` (e.g., `x^2+y^2=1`, `sin(x)+cos(y)=0.5`, `y=x+sin(y)`, `x=2`).
-- **`<2 ms` Explicit Sampling + ARM `-O2` Equation Rasterizer**: Pure-C dual-variable RPN bytecode renders explicit curves across 256 columns in `<2 ms`, while general equations use an **ARM `-O2` 2-level Adaptive Marching Squares** rasterizer (`64×24 → 2×2 px`) with midpoint pole-jump rejection and a compact `3,136 B` 1-bit bitmap (falling back cleanly to interruptible Giac 1D/2D sampling when needed).
-- **Plot Analysis & `NUM` Value Table**: Default `1:1` square aspect; switch between `Trace` (`UP/DOWN` switches `f1`/`f2` or implicit curve branches with bisection refinement) and `Pan`, zoom (`+`/`-`), toggle `1:1` / `Auto Y` (`F4`), inspect **Root (`f1 = 0` or `F(x,0) = 0`), Minimum, Maximum, Intersect (`f1 = f2`)**, or press `NUM` for the value table (equations shown as `eq`).
+### 2.2 4-Curve Grayscale 2D Plotter (`SYMB` / `PLOT` / `NUM`) & Matrix/List Editors
+
+- **4 Solid 16-Level Grayscale Curves**: Plots up to 4 explicit functions `y=f(x)` or general implicit equations `F(x,y)=G(x,y)` (`f1..f4`) using distinct solid 2 px grayscale shades (`0 / 68 / 119 / 153`, replacing dashed strokes) over a muted grid/axes with a bottom-left swatch legend.
+- **Explicit sampling and ARM equation rasterization**: Pure-C dual-variable RPN bytecode with a compact constant pool renders explicit curves across 256 columns. General equations use an **ARM `-O2` 2-level Adaptive Marching Squares** rasterizer (`64×24 → 2×2 px`) with coarse-edge midpoint caching, midpoint pole-jump rejection, and on-demand `3,136 B` 1-bit bitmaps, falling back cleanly to interruptible Giac 1D/2D sampling (`PlotVarGuard` prevents stored `x`/`y` variables from shadowing plot evaluation).
+- **HP 39gII `SYMB`/`PLOT`/`NUM` Trinity & 8-Action Plot Analysis**: Full-screen `SYMB` view manages `f1..f4` checkboxes, grayscale swatches, and inline editing; `PLOT` defaults to `1:1` square aspect with `Trace` (`UP/DOWN` cycles implicit branches & active curves, keys `1`–`4` jump directly to `f1..f4`), `Pan`, zoom (`+`/`-`), merged `Auto Y` / `1:1` (`F4`), 8-action **Plot Analysis** (`Root`, `Min`, `Max`, `Intersect` incl. explicit+implicit, `Slope dy/dx`, `Jump to x=...`, `Window Setup`, `Value Table`), and `SHIFT+PLOT` / `SHIFT+NUM` setup forms supporting `pi`/`e` expressions.
+- **Full Physical Keypad Utilization**: `SHIFT+4` 5×5 **Matrix Editor** (`rref`/`det`/`inv`/`tran`/`eig`), `SHIFT+7` 24-item **List/Stats Editor** (`mean`/`std`/`med`/`sum`/`sort`/`var`), `SHIFT+Vars` 20-item Special Chars grid, `SHIFT+(`/`)` Copy/Paste clipboard, `SHIFT+HOME` Modes (with live LCD contrast `20..110`), and `SHIFT+VIEWS`/`SHIFT+0` 2-page keymap help.
 
 ### 2.3 Modern Grayscale Desktop & Low-Latency Pipeline
 
@@ -85,11 +90,12 @@ History retains up to 255 bytes per result. Copying a result that exceeds the ed
 
 - **Massive Memory Reclamation**:
   - Adopted **4 MB 1 KB Fine L2 VROM + 10 KB `.cached_bss` exclusive LRU L2 victim & sibling read-ahead cache** (128 × 1 KB L1 slots with first 16 KB pinned + 10 × 1 KB L2 slots = **138 independent 1 KB code pages in RAM**, single 2 KB direct GPMI DMA pre-populating the sibling half `page_va ^ 1024`), paired with **`68 KB` physical VRAM (Clock second-chance eviction) + `112 KB` ZRAM = `336 KB` on-chip logical RAM**; added O(1) direct page lookup tables, `.cached_bss` 1 KB staging buffer for `-marm -O3` MiniLZO, in-place SVC fast paths for `LL_SWI_ENABLE_IRQ`/`GET_CONTEXT`/`SET_CONTEXT`/`RESTORE_CONTEXT`/`SWI 0`, removed the 10× slowdown trap in `MTD_Task`/`waitIRQ`, fixed the boot `setCPUDivider` clock race, and upgraded 4bpp LCD flushing to single-window ping-pong async DMA.
-  - Added lock-free zero-SWI heap unlock `vTaskResumeAllFast()` (skipping SVC critical sections in ~99.9%+ of `malloc`/`free` calls); compiled pruned `giac_cas` (40 `.cc` modules, excluding 9 unused desktop modules and dead `libgmp.libcpp`) in compact Thumb `-Os` alongside ARM `-O2` `tommath_hp39` (119 `.c` files promoted to Tier 2) and ARM `-O2` hot micro-kernels (`SysIRQ`, FreeRTOS, `newlib_stub`, `CalcPretty`, `CalcEngine::evalRpnAt`, and general-equation Adaptive Marching Squares), with `--stub-group-size=65536` local veneers and first-16 KB pinned VROM clustering (`ExistOS.sys` `~3.52 MiB` / `3,691,988 B`, `-463 KB` smaller than Phase 6), preserving **`~241.7 KB`** contiguous on-chip dynamic heap.
+  - Added lock-free zero-SWI heap unlock `vTaskResumeAllFast()` (skipping SVC critical sections in ~99.9%+ of `malloc`/`free` calls); compiled pruned `giac_cas` (40 `.cc` modules, excluding 9 unused desktop modules and dead `libgmp.libcpp`) in compact Thumb `-Os` alongside ARM `-O2` `tommath_hp39` (119 `.c` files promoted to Tier 2) and ARM `-O2` hot micro-kernels (`SysIRQ`, FreeRTOS, `newlib_stub`, `CalcPretty`, `CalcEngine::evalRpnAt`, and general-equation Adaptive Marching Squares), with `--stub-group-size=65536` local veneers and first-16 KB pinned VROM clustering (`ExistOS.sys` `~3.55 MiB` / `3,722,340 B`), preserving **`~241.7 KB`** contiguous on-chip dynamic heap.
 - **Storage, Flashing & Config Reliability**:
   - Fixed NAND/GPMI/ECC/Dhara error propagation; added per-page readback verification after flash writes, backup-first dual-copy boot metadata writes, and FTL/FatFs/USB MSC flush error propagation;
   - EDB MSC volume stays `RO=1` on normal boot unless **`F3`** is held at startup (`USB EDB Maintenance`);
   - Dual-slot atomic JSON config (`/existos_config.json` & `.bak`) with non-fatal OOM fallbacks and zero-heap `UI_CrashScreen()`.
+- **Low-Battery Adaptive DVFS & Brownout Protection**: Keeps `DIV_CPU >= 2` (`216/144 MHz`) across FTL, ST7586S 8× LCD charge pump startup, and System init; applies 3-tier battery-voltage DVFS (`432 MHz / 1475 mV`, `288 MHz / 1375 mV`, `144 MHz / 1300 mV` with hysteresis and `+25 mV / 100 µs` stepped `VDDD` ramping); links `VDDD`/`VDDIO`/`VDDA`/`BATT` brownout IRQs to `<2 µs` emergency divider throttling (`2→3→4`), 5 s cooldown recovery, and `FTL_Sync()` safe power-off; and fixes battery-only LRADC ch 7 refresh plus USB 5V hot-unplug DC-DC handover.
 - **USB Charging Disabled by Default**: `EXISTOS_ENABLE_USB_CHARGING=OFF` (`CONFIG_ENABLE_USB_CHARGING=0`) prevents accidental charging if alkaline cells are installed, while keeping hardware fault detection and VBUS checks intact when explicitly built `ON`.
 
 ---
@@ -203,7 +209,7 @@ ExistOS-For-HP39GII/
 | Key / Combo | Action |
 | :--- | :--- |
 | **`F1`–`F6`** (Desktop) | Jump to `Apps` / `Files` / `Term` / `Sys` / `Set` / `Info` |
-| **`HOME`** | Return to `Apps` desktop (hold at boot to skip Auto-Start `Calc`) |
+| **`HOME`** | Close a dialog, return to the calculator, then return to Apps. Press `APPS` for direct exit. Hold `HOME` at boot to skip auto-start. |
 | **`VIEWS`** | Back / close popup / exit file viewer or `Plot` (also skips Auto-Start if held at boot) |
 | **`SHIFT + ON`** | Persist config, history & variables, sync flash, and power off |
 | **`ON + [+]` / `ON + [-]`** | Adjust LCD contrast in real time |
@@ -215,8 +221,8 @@ ExistOS-For-HP39GII/
 ### 5.2 Desktop Pages (`F1`–`F6`)
 
 1. **`F1: Apps`**: Hero **`Calc`** card (`ENTER` to launch) + 2×2 quick tiles (`Files`, `Term`, `Sys`, `Set`).
-2. **`F2: Files`**: FatFs browser with `BACKSPACE` parent directory, `F4` delete, and built-in **`4 KB` text previewer** (ASCII & GBK16 Chinese with a truncation indicator). Recursive directory deletion accepts paths up to 255 bytes. The browser reports preview and allocation failures.
-3. **`F3: Term`**: Interactive shell with 4-command `UP/DOWN` history and 13 commands: `help`, `clear`, `ver`, `free`, `sys`, `ps`, `df`, `ls [dir]`, `cat <file>`, `rm <path>`, `sync`, `reboot`, `off`.
+2. **`F2: Files`**: FatFs browser with `LEFT` / `BACKSPACE` / `VIEWS` parent directory, `F4` delete, and built-in **`4 KB` text previewer** (ASCII & GBK16 Chinese with a truncation indicator). Recursive directory deletion accepts paths up to 255 bytes. The browser reports preview and allocation failures.
+3. **`F3: Term`**: Interactive shell with 4-command `UP/DOWN` history, `ON`/`SHIFT+BACKSPACE` line clear, `LEFT` backspace, shifted `?`/`%`/`\`, and 13 commands: `help`, `clear`, `ver`, `free`, `sys`, `ps`, `df`, `ls [dir]`, `cat <file>`, `rm <path>`, `sync`, `reboot`, `off`.
 4. **`F4: Sys`**: Live gauges for dynamic `RAM`, physical `ZRAM` (+ compression ratio), `Disk`, CPU MHz, SoC temperature, and battery voltage.
 5. **`F5: Set`**: Scrollable settings (`Language`, `Power Save`, `LCD Contrast 20..110`, `Auto Off`, `Memory Swap`, `Auto Start`, inline `Clock HH:MM:SS` editor, and compile-locked `USB Charge`).
 6. **`F6: Info`**: Version stamp, UTC build timestamp, and quick shortcut reference.
@@ -227,15 +233,22 @@ ExistOS-For-HP39GII/
   - Stack-based bracket auto-completion (`([{}])`), `SHIFT` scientific functions (`sqrt`, `asin`/`acos`/`atan`, `exp`, `10^()`, `pi`, `e`, `i`, `!`, `ans`), `ALPHA` letter entry, and auto `ans` continuation.
   - Press **`ON/C`** during calculation to interrupt Giac immediately.
 - **Editor Softkeys (`F1`–`F6`)**:
-  - `F1: CAS` (10 calculus/algebra templates), `F2: Func` (10 common functions/constants; press `F2` inside popup for Catalog), `F3: S<>D` (also physical `APPS` / `NUM`), `F4: Rad/Deg`, `F5: Menu` (`CAS Catalog`, `Variables (VARS)`, `2D Math View`, `2D Display: ON/OFF`, `Plot f1/f2...`, `Insert ans`, `Clear History`, `Restart CAS`, `Exit to Apps`), `F6: Plot` (also physical `PLOT` key).
+  - `F1: CAS` (10 calculus/algebra templates), `F2: Func` (10 common functions/constants; press `F2` inside popup for Catalog), `F3: S<>D` (also unshifted `a b/c` when editor is empty), `F4: Rad/Deg`, `F5: Menu` (`CAS Catalog`, `Variables (VARS)`, `Matrix Editor (SH+4)`, `List Editor (SH+7)`, `Plot f1..f4 (SYMB)`, `2D Math View`, `Modes (SH+HOME)`, `Clear History`, `Restart CAS`), `F6: Plot` (also physical `PLOT` key).
   - **`SHIFT + F4`**: Open full-screen 2D natural math viewer on the latest entry.
-- **Direct Physical Keys**:
-  - **`MATH`**: Searchable **125-command CAS Catalog** (8 categories via `LEFT`/`RIGHT`, direct letter typing filters immediately, `ENTER`/`F5` inserts).
-  - **`VARS`**: **Variable Manager** (`ENTER`/`F1` inserts variable, `BACKSPACE`/`F4` purges variable; saved to the variable snapshots on exit).
+- **Direct Physical Keys (HP 39gII Faceplate)**:
+  - **`SYMB` / `PLOT` / `NUM`**: Switch between `f1..f4` Symbolic Setup, Graph, and Value Table; with **`SHIFT`**: Modes, Plot Window Setup, and Table Setup.
+  - **`MATH`** / **`SHIFT+MATH`**: Searchable **125-command CAS Catalog** / 10 CAS templates.
+  - **`VARS`** / **`SHIFT+VARS`**: **Variable Manager** / 20-item Special Chars grid (`:=`, `->`, `!=`, `<=`, `>=`, Greek letters).
+  - **`SHIFT+4`** / **`SHIFT+7`**: 5×5 **Matrix Editor** / 24-item **List & Stats Editor**.
+  - **`SHIFT+(`** / **`SHIFT+)`**: Copy / Paste clipboard; **`SHIFT+1`** `:=`, **`SHIFT+(-)`** `abs()`, **`SHIFT++`** `sum(,k,1,n)`, **`SHIFT+-`** `|_`, **`SHIFT+a b/c`** `*pi/180`, **`SHIFT+,`** Free RAM toast, **`SHIFT+HOME`** Modes & Contrast, **`SHIFT+VIEWS` / `SHIFT+0`** Keymap Help, **`APPS`** Desktop.
+- **Matrix and list input**. Use `F1/F2` to cycle matrix dimensions (1–5) or add and delete list rows. Empty matrix cells count as zero. Blank list rows are skipped, so enter `0` explicitly for a zero observation. `ENTER` advances, `F3` cycles operations, `F4` inserts, `F5` evaluates and `F6` discards the draft. If submission fails, the draft stays open.
+- **Clearing data**. Clear History and Restart CAS require confirmation with `ENTER` or `F5`. Restarting clears variables. Press `F6` to cancel.
 - **History (`UP` from editor)**:
   - `LEFT`/`RIGHT` pan long expressions/results; `F1` CopyE; `F2` CopyR; `F3` switches saved exact and decimal forms without changing `ans`; **`F4` 2D Full-Screen Viewer** (`arrows` pan, `F2` `Both`/`Res`/`In`, `F3` `S<>D`, `F4`/`F5` `<Prev`/`Next>`); `F5`/`BACKSPACE` Del; `F6`/`ON` Edit.
-- **2D Plotter & `NUM` Table**:
-  - Default `1:1` square aspect (`x:[-6.5,6.5]`, `y:[-2.473,2.473]`) with ARM `-O2` RPN sampling, domain-boundary/asymptote refinement, exact clipping, and Adaptive Marching Squares general-equation plotting: `F1` Trace/Pan (`UP/DOWN` switches `f1`/`f2` or implicit branches in Trace); `F2`/`+` Zoom In; `F3`/`-` Zoom Out; `F4` toggles `Auto` Y <-> `1:1` (`BACKSPACE` resets default `1:1` view); `F5`/`SYMB` edit `f1`/`f2` (`y=f(x)` or general `LHS=RHS`; `F1`/`UP`/`DOWN` switches drafts, `F3` inserts `y`, `F4` inserts `=`, `ENTER` or `F5` applies both); `SHIFT+F4`/`MATH` **Plot Analysis** (`Root`, `Min`, `Max`, `Intersect`, `Value Table`); `NUM` opens **`NUM` Value Table** (`UP/DOWN` scroll, `F1/F2` page, `F3` `x=0`, `LEFT/RIGHT/F4` step; shows `eq` for implicit equations, `~` for interpolated Giac values, and `--` outside the sampled range).
+- **4-Curve Grayscale Plotter & `NUM` Table**:
+  - `PLOT` uses the selected history expression or editor text. It reuses a matching curve or an empty slot. A full set opens `SYMB` without overwriting curves. With all curves disabled, enable one in `SYMB`. The intersection command uses the active and next enabled curves, at least one of which must be explicit. Invalid setup values leave the form open for correction.
+  - **`SYMB`**: Manage `f1..f4` checkboxes, grayscale swatches, inline edit (`ENTER`/`F1` or direct typing), `F2` toggle, `F3`/`BACKSPACE` clear, `F4` Window Setup, `F5`/`PLOT` draw.
+  - **`PLOT`**: Solid 2 px grayscale curves (`0/68/119/153`), default `1:1` square aspect (`x:[-6.5,6.5]`), `F1` Trace/Pan (`UP/DOWN` cycles implicit branches & active curves; `1`–`4` jump Trace to `f1..f4`), `F2`/`+` Zoom In, `F3`/`-` Zoom Out, `F4` merged `Auto Y` <-> `1:1`, `BACKSPACE` reset `1:1`, `SHIFT+F4`/`MATH` 8-action **Plot Analysis** (`Root`, `Min`, `Max`, `Intersect` incl. explicit+implicit, `Slope dy/dx`, `Jump to x=...`, `Window Setup`, `Value Table`), `NUM` multi-column Value Table (`F5` scrolls columns when >2 curves active, `SHIFT+NUM` setup).
 
 ---
 
@@ -279,13 +292,13 @@ cmake --build build -j"$(nproc)"
 
 ### 6.4 Binary Verification & Telemetry
 
-Expected outputs: `build/OSLoader/OSLoader.sb` (`97,952 B`) and `build/System/ExistOS.sys` (`~3.52 MiB` / `3,691,988 B`):
+Expected outputs: `build/OSLoader/OSLoader.sb` (`100,752 B`) and `build/System/ExistOS.sys` (`~3.55 MiB` / `3,722,340 B`):
 ```bash
 ./tools/sbtools/sbtoelf -n -z -d build/OSLoader/OSLoader.sb
 arm-none-eabi-nm -S build/System/sys.elf | grep -E " (__HEAP_START|g_ui_framebuffer|g_cas_stack|ui_find_hanzi12|RunNativeCalc|IRQ_ISR|SWI_ISR|vTaskResumeAllFast)$"
 arm-none-eabi-objdump -d build/System/sys.elf | grep -A 12 "<_ZN4giac12giac_yyparseEPv>:"
 ```
-Expected: `sbtoelf` passes all CRC/SHA-1/CBC-MAC checks, `__HEAP_START = 0x02017920`, even ARM addresses for `IRQ_ISR`/`SWI_ISR`/`vTaskResumeAllFast`, and `movs r3, #200` in `giac_yyparse`. CDC telemetry outputs at `14400 bps` on `/dev/ttyACM0` (Linux requires `TCSETS2`/`BOTHER` with `DTR=1, RTS=0`).
+Expected: `sbtoelf` passes all CRC/SHA-1/CBC-MAC checks, `__HEAP_START = 0x02017930`, even ARM addresses for `IRQ_ISR`/`SWI_ISR`/`vTaskResumeAllFast`, and `movs r3, #200` in `giac_yyparse`. CDC telemetry outputs at `14400 bps` on `/dev/ttyACM0` (Linux requires `TCSETS2`/`BOTHER` with `DTR=1, RTS=0`).
 
 ---
 

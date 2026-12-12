@@ -111,15 +111,25 @@ static void expect(const string &data) {
     assert(!handles);
 }
 
+static void expectBuffered(const string &data) {
+    FIL f{};
+    char buffer[4096];
+    size_t size = 999;
+    assert(calcStorageLoad(&f, paths, buffer, sizeof(buffer), size));
+    assert(size == data.size() && !memcmp(data.data(), buffer, size) && !handles);
+}
+
 int main() {
     FIL f{};
     assert(!calcStorageOpen(&f, paths, 4096));
     disk['t'] = "legacy temporary";
     expect(disk.at('t'));
+    expectBuffered(disk.at('t'));
     disk['p'] = "legacy primary";
     expect(disk.at('p'));
     assert(save("") && disk.at('a') == snapshot(1, "") && disk.at('p') == "legacy primary");
     expect("");
+    expectBuffered("");
     assert(!save(string(4097, 'x')));
 
     const string old(4096, 'x'), current(4096, '\xff');
@@ -131,6 +141,12 @@ int main() {
         printf("open %c: %zu opens, %zu reads, %zu bytes\n", active, opens, reads, bytes);
         assert(opens == 2 && bytes == 4146);
         reset();
+        expectBuffered(current);
+        assert(opens == 2 && reads == 3 && bytes == 4146);
+        reset(5);
+        shortRead = true;
+        expectBuffered(old);
+        reset();
         assert(save(current) && !creates && bytes == 4146);
         reset();
         assert(save(old) && creates == 1 && bytes == 4146);
@@ -140,6 +156,9 @@ int main() {
         reset();
         expect(current);
         assert(bytes == 8242);
+        reset();
+        expectBuffered(current);
+        assert(reads == 4 && bytes == 8242);
         assert(save(old) && disk.at(inactive) == snapshot(1, old));
     }
 
@@ -167,6 +186,10 @@ int main() {
     assert(!calcStorageOpen(&f, paths, 4096));
     disk.at('p') = snapshot(3, old + "x");
     assert(!calcStorageOpen(&f, paths, 4096));
+
+    char buffer[4096];
+    size_t size = 123;
+    assert(!calcStorageLoad(&f, paths, buffer, sizeof(buffer), size) && !size && !handles);
 
     const string next(300, 'z');
     for (bool corrupt : {false, true}) {

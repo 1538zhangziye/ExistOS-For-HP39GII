@@ -58,7 +58,8 @@ extern "C" void giac_ensure_slab_init(void) {
     if (!slab_inited) {
         giac::tab16 = (giac::four_int *)0x02000000;   /* 256 * 16 B = 4 KB  */
         giac::tab24 = (giac::six_int *)0x02001000;    /* 512 * 24 B = 12 KB */
-        giac::tab48 = (giac::twelve_int *)0x02004000; /* 256 * 48 B = 12 KB */
+        giac::tab32 = (giac::eight_int *)0x02004000;  /* 384 * 32 B = 12 KB */
+        giac::tab48 = 0;
         slab_inited = true;
     }
 }

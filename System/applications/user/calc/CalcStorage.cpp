@@ -106,19 +106,20 @@ Slot inspect(FIL *file, const char *path, size_t max_payload, bool allow_legacy)
     return slot;
 }
 
-void verify(Slot &slot, const char *compare, size_t compare_size) {
+void verify(Slot &slot, const char *compare, size_t compare_size, char *data) {
     if (slot.state != SlotState::Candidate) return;
     char chunk[128];
     const FSIZE_t payload = f_size(slot.file) - HEADER_SIZE;
     bool matches = compare != nullptr && payload == compare_size;
     for (FSIZE_t remaining = payload; remaining > 0;) {
-        const UINT count = remaining < sizeof(chunk) ? static_cast<UINT>(remaining) : sizeof(chunk);
-        if (!readAll(slot.file, chunk, count)) {
+        const UINT count = data || remaining < sizeof(chunk) ? static_cast<UINT>(remaining) : sizeof(chunk);
+        char *dst = data ? data : chunk;
+        if (!readAll(slot.file, dst, count)) {
             slot.state = SlotState::IoError;
             return;
         }
-        slot.hash = checksum(slot.hash, chunk, count);
-        if (matches) matches = memcmp(compare + (payload - remaining), chunk, count) == 0;
+        slot.hash = checksum(slot.hash, dst, count);
+        if (matches) matches = memcmp(compare + (payload - remaining), dst, count) == 0;
         remaining -= count;
     }
     slot.state = (slot.hash ^ UINT32_MAX) == slot.expected ? SlotState::Complete : SlotState::Invalid;
@@ -136,15 +137,15 @@ struct Snapshots {
     Slot primary;
     Slot alternate;
 
-    Slot &latest(const char *compare = nullptr, size_t size = 0) {
+    Slot &latest(const char *compare = nullptr, size_t size = 0, char *data = nullptr) {
         // Header generations only determine validation order. A failed CRC
         // must never disqualify the other slot, even across generation wrap.
         const bool alt = preferAlternate(primary, alternate);
         Slot &first = alt ? alternate : primary;
         Slot &second = alt ? primary : alternate;
-        verify(first, compare, size);
+        verify(first, compare, size, data);
         if (first.state == SlotState::Complete) return first;
-        verify(second, compare, size);
+        verify(second, compare, size, data);
         return second.state == SlotState::Complete ? second : primary;
     }
 
@@ -153,13 +154,12 @@ struct Snapshots {
     }
 };
 
-} // namespace
-
-bool calcStorageOpen(FIL *file, const CalcStoragePaths &paths, size_t max_payload) {
+bool loadSnapshot(FIL *file, const CalcStoragePaths &paths, size_t max_payload,
+                  char *data, size_t *size) {
     FIL other{};
     Snapshots slots{inspect(file, paths.primary, max_payload, true),
                     inspect(&other, paths.alternate, max_payload, false)};
-    Slot &selected = slots.latest();
+    Slot &selected = slots.latest(nullptr, 0, data);
     Slot &unused = &selected == &slots.primary ? slots.alternate : slots.primary;
     const bool closed = unused.close();
     if (selected.state != SlotState::Complete && selected.state != SlotState::Legacy) {
@@ -172,6 +172,15 @@ bool calcStorageOpen(FIL *file, const CalcStoragePaths &paths, size_t max_payloa
     }
 
     const FSIZE_t offset = selected.state == SlotState::Complete ? HEADER_SIZE : 0;
+    if (data) {
+        const FSIZE_t payload = f_size(selected.file) - offset;
+        // A legacy file has no CRC and was only probed for its header.
+        const bool ok = selected.state == SlotState::Complete ||
+            (f_lseek(selected.file, 0) == FR_OK && (!payload || readAll(selected.file, data, payload)));
+        if (!selected.close() || !closed || !ok) return false;
+        *size = payload;
+        return true;
+    }
     if (f_lseek(selected.file, offset) != FR_OK) {
         selected.close();
         return false;
@@ -179,6 +188,18 @@ bool calcStorageOpen(FIL *file, const CalcStoragePaths &paths, size_t max_payloa
     // Transfer the open FatFs handle to the caller (FF_FS_TINY, no private buffer).
     if (selected.file != file) *file = *selected.file;
     return true;
+}
+
+} // namespace
+
+bool calcStorageOpen(FIL *file, const CalcStoragePaths &paths, size_t max_payload) {
+    return loadSnapshot(file, paths, max_payload, nullptr, nullptr);
+}
+
+bool calcStorageLoad(FIL *file, const CalcStoragePaths &paths, char *data,
+                     size_t capacity, size_t &size) {
+    size = 0;
+    return data && loadSnapshot(file, paths, capacity, data, &size);
 }
 
 bool calcStorageSave(FIL *file, const CalcStoragePaths &paths, const char *data,

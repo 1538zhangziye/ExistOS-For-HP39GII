@@ -44,20 +44,22 @@
 | 地址范围 | 用途 | 备注 |
 | :--- | :--- | :--- |
 | `0x00000000 .. 0x00000043` | `.init.text` ARM 异常向量表与跳转池 | 位于 `OSLoader/boot/core/boot_asm.S` |
-| `0x00000044 .. __HEAP_START` | `.text` + `.rodata` + `.data` + `.bss` | GCC 10.3.1 `__HEAP_START = 0x00076000`（两套工具链一致） |
-| `__HEAP_START .. 0x0007F13F` | OSLoader 运行时堆（`_sbrk`） | 总容量约 36.31 KiB（GCC 14.2.1 同为 36.31 KiB，`HEAP_END = 0x0007F140`） |
+| `0x00000044 .. __HEAP_START` | `.text` + `.rodata` + `.data` + `.bss` | GCC 10.3.1 `__HEAP_START = 0x00077000`（含自适应 DVFS/欠压保护）；GCC 14.2.1 `__HEAP_START = 0x00076000` |
+| `__HEAP_START .. 0x0007F13F` | OSLoader 运行时堆（`_sbrk`） | GCC 10.3.1 约 32.31 KiB，GCC 14.2.1 约 36.31 KiB（`HEAP_END = 0x0007F140`） |
 | `0x0007F140 .. 0x0007FFFF` | 各特权模式异常栈（8 字节对齐） | `SYS`/`SVC`/`IRQ`/`FIQ`/`UND`/`ABT` 独立栈，`ABT` 栈顶 `0x00080000` |
+
+当前 [引导器链接脚本](Script/ldr_ld.script) 将 `vm_dma_buf` 放在 `mmu_tables` 之后。GCC 10 和 14 的缓冲区范围均为 `[0x53440, 0x53C40)`，按 32 B 对齐，位于 `__cached_bss_start__ = 0x54000` 之前。与上一四曲线镜像相比，`.bss` 对齐开销减少 4 KiB。可用 `arm-none-eabi-nm -nS build/OSLoader/rom.elf | grep -E 'mmu_tables|vm_dma_buf|__cached_bss|__HEAP_START'` 核对。
 
 ### 3.2 ExistOS.sys 虚拟 RAM 布局（`VM_RAM_BASE = 0x02000000`）
 | 虚拟地址范围 | 大小 | 用途 |
 | :--- | :--- | :--- |
 | `0x02000000 .. 0x02000FFF` | 4 KiB | Giac `tab16` 分配区 |
 | `0x02001000 .. 0x02003FFF` | 12 KiB | Giac `tab24` 分配区 |
-| `0x02004000 .. 0x02006FFF` | 12 KiB | Giac `tab48` 分配区 |
-| `0x02007000 .. __data_end` | 1,684 B（GCC 10.3.1，`size` 计 2,024 B） | `ExistOS.sys` 的 `.data` 段 |
+| `0x02004000 .. 0x02006FFF` | 12 KiB | Giac `tab32` 分配区（384 个向量槽） |
+| `0x02007000 .. __data_end` | 1,700 B（GCC 10.3.1，`size` 计 2,040 B） | `ExistOS.sys` 的 `.data` 段 |
 | `_sbss .. _ebss` | 62,080 B（GCC 10.3.1） | `.bss`，含 28 KiB 的 `CalcEval` 栈与 16,256 B 的 UI 帧缓冲 |
 | `_ebss .. SYSTEM_STACK` | 4 KiB | 启动、IRQ 与 SVC 系统栈 |
-| `__HEAP_START ..` | 片上余量及可选 Flash 交换 | FreeRTOS 与 Newlib 堆，由 `OnChipMemorySize` 与 1 MiB VM RAM 上限约束（GCC 10.3.1 起始 `0x02017920`） |
+| `__HEAP_START ..` | 片上余量及可选 Flash 交换 | FreeRTOS 与 Newlib 堆，由 `OnChipMemorySize` 与 1 MiB VM RAM 上限约束（GCC 10.3.1 起始 `0x02017930`） |
 
 ### 3.3 OSLoader ↔ System 中断/软中断向量 ABI
 - `OSLoader/boot/core/boot_asm.S` 返回用户向量采用 `SUBS PC, LR, #4`：
@@ -104,7 +106,11 @@ cmake --build build -j4
 
 | 工具链与充电选项 | `rom.elf`（text / data / bss，字节） | `OSLoader.sb`（字节） | `sys.elf`（text / data / bss，字节） | `System __HEAP_START` | `ExistOS.sys`（字节） | 系统签名头第 4 字 |
 | :--- | :--- | ---: | :--- | :--- | ---: | :--- |
-| GCC 10.3.1，OFF（本轮分页、精确消元、绘图与快照复核） | `95719 / 2000 / 385608` | 97,952 | `3689957 / 2024 / 66184` | `0x02017920` | 3,691,988 | `cc879c28` |
+| GCC 10.3.1，OFF（当前：低电自适应 DVFS/欠压保护 + 引导中频护航） | `98499 / 2024 / 386896` | 100,752 | `3720285 / 2048 / 66176` | `0x02017930` | 3,722,340 | `27795c4d` |
+| GCC 14.2.1，OFF（当前：低电自适应 DVFS/欠压保护 + 引导中频护航） | `96706 / 2008 / 384608` | 98,944 | `3764277 / 1760 / 66376` | `0x020179D0` | 3,766,040 | `ef06fce6` |
+| GCC 10.3.1，OFF（四曲线交互、变量恢复与页布局） | `96379 / 2000 / 384944` | 98,608 | `3714813 / 2040 / 66184` | `0x02017930` | 3,716,860 | `b0bdc647` |
+| GCC 14.2.1，OFF（当前四曲线交互、变量恢复与页布局） | `94686 / 1984 / 386656` | 96,896 | `3759813 / 1760 / 66376` | `0x020179D0` | 3,761,576 | `f648ff54` |
+| GCC 10.3.1，OFF（前期分页、精确消元、绘图与快照复核） | `95719 / 2000 / 385608` | 97,952 | `3689957 / 2024 / 66184` | `0x02017920` | 3,691,988 | `cc879c28` |
 | GCC 14.2.1，OFF（同上） | `94068 / 1984 / 387272` | 96,288 | `3735009 / 1744 / 66376` | `0x020179C0` | 3,736,760 | `e89d3d57` |
 | GCC 10.3.1，OFF（上一工作区含通用方程绘图、`Auto↔1:1`/矩阵排版及根号 `rref` 泄漏与中断修复） | `96075 / 2000 / 385248` | 98,304 | `3685021 / 2016 / 66176` | `0x02017910` | 3,687,044 | `311f46c8` |
 | GCC 10.3.1，OFF（前次工作区含通用方程 2D 绘图与 ARM `-O2` 光栅化） | `96075 / 2000 / 385248` | 98,304 | `3678005 / 2016 / 66176` | `0x02017910` | 3,680,028 | `5d31d4b6` |
@@ -167,8 +173,10 @@ Linux 下，仓库的 `99-hp39gii.rules` 覆盖 `066f:3770`（STMP3770 HID 恢�
 1. **首次格式化**。仅在确认数据区为空或已备份、确实需要初始化时，按提示使用 `F2` 格式化。出现挂载 I/O 错误时，可按 `Enter` 重试或按 `F6` 继续启动。
 2. **USB 充电保护确认**。打开 `F5 Set`，确认默认配置下 `USB Charge` 显示为锁定关闭。
 3. **Calc 启动、求值与多次重入**。在应用页选中 `Calc`，按 `ENTER` 启动。核对 `x+x → 2*x`、`int(sqrt(1-x^2),x,0,1) → 1/4*pi` 和全屏分式显示。输入 `1/3` 再输入 `ans+1/6`，应得到 `1/2`。在历史中对 `1/3` 连按两次 `S<>D`，核对小数和分数之间的切换。按 `HOME` 返回桌面，再打开 `Calc` 核对历史与变量。
-4. **USB MSC 模式测试**。按住 `F2` 开机进入 USB MSC 模式，挂载后拷贝测试文件，在主机上安全弹出后再按设备的 `Views` 键。重新进入数据模式后核对测试文件，验证写入和刷盘结果。
-5. **刷回原生系统**：在任何界面按 `ON + F5` 进入恢复菜单选择全盘格式化，完成后重启即可在 Windows 环境下用官方工具刷回原厂 HP 39gII 固件。
+4. **变量与操作回归**。先备份两份变量文件及两份历史文件。在空白测试会话输入 `a=3`、`b=1/2`，退出重进检查 `a+b` 得 `7/2`。再输入 `a=4`，退出重进检查结果为 `9/2`。测试 `SHIFT+7` 列表空行不计零、`SHIFT+4` 矩阵输入超限保留草稿，以及清空历史和重启 CAS 的取消键。
+5. **四曲线和内存**。填满四槽后从编辑栏尝试新增曲线，核对原槽均保留。切换 `SYMB → PLOT → NUM`、角度和视窗。左右追踪穿过边界，检查无残影。连续平移隐式方程，按 `ON/C` 取消，再重新绘图。记录最小空闲物理堆、UI 与 CAS 栈余量、缺页及按键延迟，另验证换页 DMA 与缓存一致性。
+6. **USB MSC 模式测试**。按住 `F2` 开机进入 USB MSC 模式，挂载后拷贝测试文件，在主机上安全弹出后再按设备的 `Views` 键。重新进入数据模式后核对测试文件，验证写入和刷盘结果。
+7. **刷回原生系统**：在任何界面按 `ON + F5` 进入恢复菜单选择全盘格式化，完成后重启即可在 Windows 环境下用官方工具刷回原厂 HP 39gII 固件。
 
 ## 6. 复核修复与验收
 
@@ -183,10 +191,12 @@ Linux 下，仓库的 `99-hp39gii.rules` 覆盖 `066f:3770`（STMP3770 HID 恢�
 | 键盘扫描与栈安全 | `stmp_gpio.c` 开启 `HW_PINCTRL_PULL1` 列线上拉并在全行 Hi-Z 时执行 2 µs 列预充与 25 µs 稳定延时，消除同列鬼键；`No System Installed` 界面改为直读实时按键矩阵解锁 `F3`；移除 `parseCDCCommand()` 中全部 `sscanf`（消除 `TinyUSB` 1,024 B 栈溢出并回收 4 KB SRAM）且将 `TinyUSB` 栈扩至 1,536 B、`FTL` 栈扩至 1,280 B。**真机实测 `DIN1=1edf0000`、按 `F3` 正常切换 `RO=0` 且无栈溢出。**[键盘驱动](OSLoader/drivers/input/stmp_gpio.c) · [命令解析](OSLoader/start.c) |
 | 真机刷写与冷启动 | **旧版真机记录**：`OSLoader.sb`（104,752 B，页 1408 + 备份/主副本 NCB/LDLB/DBBT，1,489 KB/s）与含原生 `Calc` 的 `ExistOS.sys`（5,211,992 B / 5,212,152 B，页 1984..4528，1,424 KB/s）均通过逐页回读校验无报错。原生 Calc 早期版本另有持续运行 16 分钟 CDC 遥测：`Allocate MEM: 19 KB`（桌面）/ `33 KB`（运行 `Calc`，长期稳态不增长）、`SRAM Heap Pre-allocated: 38 KB`、`ZRAM: 27/104 KB`、`UICore` 栈余量 `747/1024 words`、`CalcEval` 栈余量 `10,150/10,240 words`、`Flash ECC FATAL: 0`、`PWD_BATTCHRG: 1`、`RO=1`。 |
 | Giac 解析栈与源码重编 | `giac_cas` 直接从源码裁剪重编（移除 `plot3d`/`tex`/`help`/`mathml`/`cocoa`/`pari`/`isom`/`quater`/`k_cppsdk` 9 个模块），`HP39` 模式生效 `YYINITDEPTH=200` / `YYMAXDEPTH=201`。当前 `CalcEval` 静态栈为 28 KiB，UI 自然排版在 4 KiB 的 `UICore` 任务栈上执行。[解析器](Libs/src/khicas/input_parser.cc) · [构建脚本](System/CMakeLists.txt) · [任务栈](System/core/main.c) · [UI 任务](System/graphics/SystemUI.c) |
-| 原生 `Calc` 与 2D 绘图器 | `CalcEngine` 负责异步求值，绘图支持双精度显式 RPN（`<2 ms`）、ARM `-O2` 二级自适应 Marching Squares 通用方程光栅化（`3,136 B` 1-bit 位图、边中点极点过滤与 `CalcEval` 后台按行扫描）、`Auto↔1:1` 双向重采样及 Giac 1D/2D 回退；`CalcPretty`/`CalcApp` 对 `>=3` 行及高 2D 矩阵收紧行距并扩展历史卡片至 `77 px`；修复 Giac `delete_ref_vecteur()` 动态缓冲区永久泄漏、`>=4` 根号超限空指针崩溃与异步中断全链路安全退出（宿主机 LSan `0 B` 泄漏、`15×47` 异步中断、ASan 绘图与排版单测全部通过）。历史与变量分别交替写入各自的 `.txt` 和 `.bak`，读取时按代次和 CRC32 选择有效记录。[CalcPlotRpn.h](System/applications/user/calc/CalcPlotRpn.h) · [CalcEngine.cpp](System/applications/user/calc/CalcEngine.cpp) · [CalcApp.cpp](System/applications/user/calc/CalcApp.cpp) · [CAS 复核修复与验证](HANDOFF.md#24-calc-复核修复与验证) |
-| Calc 与 Files 交互复核 | 历史数字切换复用已保存的表示。双曲线分槽排队，`NUM` 标记 Giac 插值。Files 路径、预览和 FatFs 低内存场景返回错误提示。[宿主机与 ARM926 验证](HANDOFF.md#25-calc-交互绘图与文件浏览复核) |
+| 原生 `Calc` 与 2D 绘图器 | `CalcEngine` 负责异步求值，绘图支持双精度显式 RPN、ARM `-O2` 二级自适应 Marching Squares 通用方程光栅化（`3,136 B` 1-bit 位图、边中点极点过滤与 `CalcEval` 后台按行扫描）、`Auto↔1:1` 双向重采样及 Giac 1D/2D 回退；`CalcPretty`/`CalcApp` 对 `>=3` 行及高 2D 矩阵收紧行距并扩展历史卡片至 `77 px`；修复 Giac `delete_ref_vecteur()` 动态缓冲区永久泄漏、`>=4` 根号超限空指针崩溃与异步中断全链路安全退出（宿主机 LSan `0 B` 泄漏、`15×47` 异步中断、ASan 绘图与排版单测全部通过）。历史与变量分别交替写入各自的 `.txt` 和 `.bak`，读取时按代次和 CRC32 选择有效记录。[CalcPlotRpn.h](System/applications/user/calc/CalcPlotRpn.h) · [CalcEngine.cpp](System/applications/user/calc/CalcEngine.cpp) · [CalcApp.cpp](System/applications/user/calc/CalcApp.cpp) · [CAS 复核修复与验证](HANDOFF.md#24-calc-复核修复与验证) |
+| Calc 与 Files 交互复核 | 历史数字切换复用已保存的表示。四曲线分槽排队，`NUM` 标记 Giac 插值。Files 路径、预览和 FatFs 低内存场景返回错误提示。[宿主机与 ARM926 验证](HANDOFF.md#25-calc-交互绘图与文件浏览复核) |
 | 输入响应、脏区刷屏与现代灰阶桌面 | OSLoader 按 10 ms 周期轮询按键，提供 FIFO 与 Fast SWI。System 采用 4bpp 帧缓冲与脏矩形提交。[键盘](OSLoader/drivers/input/keyboard_up.c) · [显示](OSLoader/drivers/display/display_up.c) · [UI](System/graphics/UICore.cpp) |
 | 2026-12-12 复核 | 修复重复缺页时丢弃脏缓存、过时 ZRAM 副本、Giac 解析诊断引用失效及长结果截断。VARS 禁止按截断名删除。双槽按代次校验、完整读取后使用。新增 [宿主回归](tests/run.sh)、[ARM 求值测试](tests/arm/calc.py) 与 [VROM 回放](tests/arm/vrom.py)。[详细计数及已知限制](HANDOFF.md#27-2026-12-12-性能复核与回归) |
+| 2026-12-12 当前复核 | [按键和真实帧缓冲测试](tests/ui/ui.cpp) 验证局部刷新与整屏像素一致、草稿保护、清除确认和过期请求。[ARM 跨会话测试](tests/arm/calc.py) 覆盖快照变量名生命周期、普通等号改值和退出重载。[VROM 模型](tests/arm/vrom.py) 的 35 项读页由 15,747 降至 12,576。详见 [HANDOFF §2.7](HANDOFF.md#27-2026-12-12-性能复核与回归)。 |
+| 2026-12-12 四曲线对照版本 `d04be850` | `tlsf` 切 ARM `-O2` 并补全 `MAX_FLI`/`REAL_FLI`/`calloc_ex` 溢出保护；`vmMgr_ReleaseAllPage()` 重置 ZRAM 池并优化只读 VRAM 页驱逐；Giac 12 KB 槽升级为 `tab32`（384×32 B 向量池，+50% 容量），扩展 `small_rref` 支持 `c*sqrt(n)` 与分数行；`CalcPretty` 递归限 12 并抽离 `noinline` 矩阵/回退函数（`measure=48 B`、`draw=120 B`）；升级 4 曲线纯实线 16 级灰阶绘图（`0/68/119/153`）、按需 `implicit_bits` 指针与紧凑 RPN 常量池（`CalcState=27,696 B`、`PlotVarGuard` 防 `x`/`y` 遮蔽、显式+隐式交点）；激活 HP 39gII `SYMB`/`PLOT`/`NUM` 三位一体与 `SHIFT+4` 矩阵 / `SHIFT+7` 列表 / `SHIFT+Vars` 符号 / Setup / Modes / Help 全键位。宿主机 7 套件 + LSan、GCC 10.3.1/14.2.1 双构建（`OSLoader.sb = 98,640 B`、`__HEAP_START = 0x00077000`、`ExistOS.sys = 3,712,716 B`）与 ARM926 `calc.py`/`vrom.py` 全通过。 |
 | 历史版本复核 | Phase 7（消除 VROM 抖动与零 SWI 堆解锁）在 Phase 5/6 基础上完成四项根治优化：① VROM 切回 4 MB **1 KB Fine L2**（128 × 1 KB L1 槽位，首 16 KB 钉住 + 112 可驱逐槽）并新增 `.cached_bss` **`10 KB` 独占 LRU L2 Victim + 2 KB 同页另一半预取缓存**（片上驻留 138 个独立 1 KB 代码页，单次 2 KB 直接 GPMI DMA 读入非缓存 `vrom_dma_buf[2048]`），搭配 `68 KB` 物理 VRAM + `112 KB` ZRAM（`336 KB` 逻辑 RAM）；② 修复 `OSLoader/start.c` `vMainThread_thumb_entry()` 中 `setCPUDivider(2)` 覆盖 432 MHz 时钟竞态；③ 新增 `vTaskResumeAllFast()`（Tier 1 ARM `-O2`）接入 `__malloc_unlock()`，消除 ~99.9%+ `malloc`/`free` 的 SVC 临界区；④ 40 个裁剪后 `giac_cas` 模块与 `calc_engine`（保留 `evalRpnAt` ARM `-O2`）切回紧凑 Thumb `-Os`（`.text` 立减 **-515 KB**），保留 `tommath_hp39`/RTOS/`SysIRQ`/`newlib_stub`/`CalcPretty` 为 ARM `-O2` 并将 `libtommath_hp39` 提升至 Tier 2。已通过宿主机 ASan/UBSan 全部单测（`test_phase7` `5/5`+`4/4`、`test_phase5` `14/14`+`22/22`、`test_pretty` `31/31`）、反汇编/符号审计及 GCC 10.3.1/14.2.1 双工具链洁净构建（GCC 10.3.1 `OSLoader.sb = 98,304 B`、`ExistOS.sys = 3,640,108 B`、`rom.elf` `__HEAP_START = 0x00076000`、`sys.elf` `__HEAP_START = 0x02017910`），并于 2026-12-11 完成 HP 39gII 真机单会话双刷与复位 CDC 遥测验收（`432 MHz / 216 MHz`、`Core Temp 28 C`、`Free PhyMem 18,696 B`、`Flash ECC: 0`、`PWD_BATTCHRG: 1`、`RO=1`，详见 §6.1 与 [交接文档](HANDOFF.md)）。 |
 
 ### 6.1 2026-12-11 真机刷写与复位冒烟（Phase 7）

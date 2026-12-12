@@ -64,7 +64,7 @@
     uint8_t *CachePageVROM = &CachePageTotal[0];
     uint8_t *CachePageVRAM = &CachePageTotal[NUM_CACHEPAGE_VROM * VROM_PAGE_SIZE];
     /* The single pager waits for each MTD/FTL request before reusing this uncached sector. */
-    static uint8_t vm_dma_buf[2048U] __attribute__((aligned(32)));
+    static uint8_t vm_dma_buf[2048U] __attribute__((section(".vm_dma_bss"), aligned(32)));
 
     uint8_t ZRAM[ZRAM_SIZE] __attribute__((section(".cached_bss"), aligned(8)));
     static uint16_t ZRAMOffset_Tab[ZRAM_MAX_PAGES] __attribute__((section(".cached_bss")));
@@ -518,12 +518,12 @@ static CachePageInfo_t *lru_search_by_vaddr(CachePageInfo_t *tail, uint32_t vadd
  * - After mapping a newly loaded VA, invalidate D-cache (and I-cache for VROM),
  *   drain write buffer, and invalidate single-MVA TLB.
  */
-static void vm_evict_unmap_va(uint32_t old_va, bool is_vrom, bool dcache_already_cleaned)
+static void vm_evict_unmap_va(uint32_t old_va, bool is_vrom, bool dcache_already_cleaned, bool clean_ro)
 {
     if (old_va != 0U) {
         uint32_t page_sz = is_vrom ? VROM_PAGE_SIZE : VRAM_PAGE_SIZE;
         if (!dcache_already_cleaned) {
-            if (is_vrom) {
+            if (is_vrom || clean_ro) {
                 mmu_invalidate_dcache(old_va, page_sz);
             } else {
                 mmu_clean_invalidated_dcache(old_va, page_sz);
@@ -737,7 +737,7 @@ static int save_cache_page(uint8_t idx, bool *dcache_cleaned_out)
             return -4;
         }
 
-        memcpy(vm_dma_buf + sector_off, (const uint8_t *)phy_addr, PAGE_SIZE);
+        memcpy(vm_dma_buf + sector_off, (const uint8_t *)phy_addr, VRAM_PAGE_SIZE);
 
         ftl_ret = FTL_WriteSector(on_sector, 1U, vm_dma_buf);
         if (ftl_ret != 0) {
@@ -784,6 +784,19 @@ void vmMgr_ReleaseAllPage(void)
     CachePageVRAMHead = 0U;
     CachePageVRAMTail = (uint8_t)(NUM_CACHEPAGE_VRAM - 1U);
     vrom_l2_init();
+
+    /* Cold start and subsequent resets both need exactly one fresh pool. */
+    zram_lock();
+    memset(ZRAMOffset_Tab, 0, sizeof(ZRAMOffset_Tab));
+    memset(ZRAMSize_Tab, 0, sizeof(ZRAMSize_Tab));
+    if (zram_pool_inited) {
+        destroy_memory_pool(ZRAM);
+    }
+    zram_pool_inited = init_memory_pool(sizeof(ZRAM), ZRAM) != (size_t)-1;
+    zram_unlock();
+    if (!zram_pool_inited) {
+        VM_ERR("FATAL: ZRAM TLSF init_memory_pool failed!\n");
+    }
 }
 
 #else
@@ -879,6 +892,15 @@ void vmMgr_task(void)
                     (unsigned long)currentFault.FaultMemAddr,
                     (unsigned long)currentFault.FSR);
 
+#if SEPARATE_VMM_CACHE
+            /* An earlier queued fault may already have evicted this RAM page.
+             * Restore its normal mapping and let the faulting store retry. */
+            if (currentFault.FSR == FSR_DATA_WR_RDONLY &&
+                currentFault.FaultMemAddr - VM_RAM_BASE < VM_RAM_SIZE &&
+                vram_lookup_idx(currentFault.FaultMemAddr) == CACHE_IDX_NONE) {
+                currentFault.FSR = FSR_DATA_ACCESS_UNMAP_DAB;
+            }
+#endif
             switch (currentFault.FSR) {
             case FSR_DATA_ACCESS_UNMAP_PAB:
             case FSR_DATA_ACCESS_UNMAP_DAB: {
@@ -928,7 +950,7 @@ void vmMgr_task(void)
                     if (old_va != 0U) {
                         vrom_set_idx(old_va, CACHE_IDX_NONE);
                     }
-                    vm_evict_unmap_va(old_va, true, false);
+                    vm_evict_unmap_va(old_va, true, false, true);
                     CachePageInfoVROM[idx].mapToVirtAddr = 0U;
                     CachePageInfoVROM[idx].flags = 0U;
 
@@ -1068,7 +1090,7 @@ void vmMgr_task(void)
                     if (old_va != 0U) {
                         vram_set_idx(old_va, CACHE_IDX_NONE);
                     }
-                    vm_evict_unmap_va(old_va, false, dcache_cleaned);
+                    vm_evict_unmap_va(old_va, false, dcache_cleaned, !dcache_cleaned);
                     CachePageInfoVRAM[idx].mapToVirtAddr = 0U;
                     CachePageInfoVRAM[idx].flags = 0U;
 
@@ -1189,7 +1211,7 @@ void vmMgr_task(void)
                     g_vm_in_pagefault = false;
                     break;
                 }
-                vm_evict_unmap_va(CachePageCur->mapToVirtAddr, CachePageCur->onPart == MAP_PART_RAWFLASH, false);
+                vm_evict_unmap_va(CachePageCur->mapToVirtAddr, CachePageCur->onPart == MAP_PART_RAWFLASH, false, false);
                 CachePageCur->mapToVirtAddr = 0U;
                 CachePageCur->onPart = 0U;
                 CachePageCur->dirty = false;
@@ -1362,15 +1384,6 @@ void vmMgr_init(void)
 
 #if SEPARATE_VMM_CACHE
     zram_mutex = xSemaphoreCreateMutex();
-    size_t pool_sz = init_memory_pool(sizeof(ZRAM), ZRAM);
-    if (pool_sz == (size_t)-1) {
-        VM_ERR("FATAL: ZRAM TLSF init_memory_pool failed!\n");
-        zram_pool_inited = false;
-    } else {
-        zram_pool_inited = true;
-    }
-    memset(ZRAMOffset_Tab, 0, sizeof(ZRAMOffset_Tab));
-    memset(ZRAMSize_Tab, 0, sizeof(ZRAMSize_Tab));
 #endif
 
     mapListInit();

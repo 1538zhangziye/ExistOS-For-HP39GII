@@ -13,6 +13,7 @@
 #define PLL_FREQ_HZ                   (480000000UL)
 #define CLKCTRL_PLL_LOCK_TIMEOUT_US   (5000U)
 #define CLKCTRL_BUSY_TIMEOUT_ITERS    (100000U)
+#define CLKCTRL_ISR_BUSY_TIMEOUT_ITERS (2000U)
 
 #define CLKCTRL_CPU_DIV_MIN           (1U)
 #define CLKCTRL_CPU_DIV_MAX           (1023U)
@@ -24,6 +25,10 @@
 int g_slowdown_enable = 0;
 static uint8_t min_cpu_frac_sd = CPU_DIVIDE_IDLE_INTIAL;
 static uint32_t g_slowdown_depth = 0;
+static volatile uint32_t g_boot_div_floor = 2U;
+static volatile uint32_t g_power_div_floor = 1U;
+static volatile uint32_t g_brownout_div_floor = 1U;
+static uint32_t g_target_cpu_div = CPU_DIVIDE_NORMAL;
 
 /*
  * IRQ-safe critical section helpers (work both pre-scheduler in CLKCtrlInit()
@@ -74,23 +79,41 @@ static void PLLEnable(bool enable)
     }
 }
 
-static void setCPUDivider_locked(uint32_t div)
+static uint32_t clkctrl_min_div_locked(void)
 {
-    if (div < CLKCTRL_CPU_DIV_MIN || div > CLKCTRL_CPU_DIV_MAX) {
-        return;
-    }
-    if (HW_CLKCTRL_CPU.B.DIV_CPU == div) {
-        return;
-    }
+    uint32_t floor = CLKCTRL_CPU_DIV_MIN;
+    uint32_t b = g_boot_div_floor;
+    uint32_t p = g_power_div_floor;
+    uint32_t bo = g_brownout_div_floor;
 
-    uint32_t timeout = CLKCTRL_BUSY_TIMEOUT_ITERS;
+    if (b > floor) {
+        floor = b;
+    }
+    if (p > floor) {
+        floor = p;
+    }
+    if (bo > floor) {
+        floor = bo;
+    }
+    if (floor > CLKCTRL_CPU_DIV_MAX) {
+        floor = CLKCTRL_CPU_DIV_MAX;
+    }
+    return floor;
+}
+
+static void setCPUDivider_hw(uint32_t div, uint32_t timeout_iters, bool abort_if_busy)
+{
+    uint32_t timeout = timeout_iters;
     while (BF_RD(CLKCTRL_CPU, BUSY_REF_CPU) && (--timeout > 0U)) {
         ;
+    }
+    if (abort_if_busy && (BF_RD(CLKCTRL_CPU, BUSY_REF_CPU) != 0U)) {
+        return;
     }
 
     /* Set new 1-bits first so DIV_CPU never drops to 0 or transiently overclocks */
     BF_SETV(CLKCTRL_CPU, DIV_CPU, div);
-    timeout = CLKCTRL_BUSY_TIMEOUT_ITERS;
+    timeout = timeout_iters;
     while (BF_RD(CLKCTRL_CPU, BUSY_REF_CPU) && (--timeout > 0U)) {
         ;
     }
@@ -98,11 +121,52 @@ static void setCPUDivider_locked(uint32_t div)
     uint32_t clr_bits = HW_CLKCTRL_CPU.B.DIV_CPU ^ div;
     if (clr_bits != 0U) {
         BF_CLRV(CLKCTRL_CPU, DIV_CPU, clr_bits);
-        timeout = CLKCTRL_BUSY_TIMEOUT_ITERS;
+        timeout = timeout_iters;
         while (BF_RD(CLKCTRL_CPU, BUSY_REF_CPU) && (--timeout > 0U)) {
             ;
         }
     }
+}
+
+static void setCPUDivider_locked(uint32_t div)
+{
+    if (div < CLKCTRL_CPU_DIV_MIN || div > CLKCTRL_CPU_DIV_MAX) {
+        return;
+    }
+    uint32_t floor = clkctrl_min_div_locked();
+    if (div < floor) {
+        div = floor;
+    }
+    if (HW_CLKCTRL_CPU.B.DIV_CPU == div) {
+        return;
+    }
+    setCPUDivider_hw(div, CLKCTRL_BUSY_TIMEOUT_ITERS, false);
+}
+
+static void setCPUDivider_isr_fast(uint32_t div)
+{
+    if (div < CLKCTRL_CPU_DIV_MIN || div > CLKCTRL_CPU_DIV_MAX) {
+        return;
+    }
+    if (HW_CLKCTRL_CPU.B.DIV_CPU >= div) {
+        return;
+    }
+    setCPUDivider_hw(div, CLKCTRL_ISR_BUSY_TIMEOUT_ITERS, true);
+}
+
+static void clkctrl_reapply_div_locked(void)
+{
+    uint32_t want = g_target_cpu_div;
+    if (g_slowdown_enable != 0) {
+        if (g_slowdown_depth > 0U) {
+            want = min_cpu_frac_sd;
+        } else if (g_slowdown_enable == 2) {
+            want = CPU_DIVIDE_PWRSAVE;
+        } else {
+            want = CPU_DIVIDE_NORMAL;
+        }
+    }
+    setCPUDivider_locked(want);
 }
 
 void setHCLKDivider(uint32_t div)
@@ -213,8 +277,68 @@ void setCPUDivider(uint32_t div)
         return;
     }
     uint32_t irq_state = clkctrl_irq_save();
+    g_target_cpu_div = div;
     setCPUDivider_locked(div);
     clkctrl_irq_restore(irq_state);
+}
+
+static void clkctrl_update_floor(volatile uint32_t *slot, uint32_t min_div)
+{
+    if (min_div < CLKCTRL_CPU_DIV_MIN) {
+        min_div = CLKCTRL_CPU_DIV_MIN;
+    } else if (min_div > CLKCTRL_CPU_DIV_MAX) {
+        min_div = CLKCTRL_CPU_DIV_MAX;
+    }
+    uint32_t irq_state = clkctrl_irq_save();
+    *slot = min_div;
+    clkctrl_reapply_div_locked();
+    clkctrl_irq_restore(irq_state);
+}
+
+void clkctrl_set_boot_floor(uint32_t min_div)
+{
+    clkctrl_update_floor(&g_boot_div_floor, min_div);
+}
+
+void clkctrl_set_power_floor(uint32_t min_div)
+{
+    clkctrl_update_floor(&g_power_div_floor, min_div);
+}
+
+void clkctrl_set_brownout_floor_isr(uint32_t min_div)
+{
+    if (min_div < CLKCTRL_CPU_DIV_MIN) {
+        min_div = CLKCTRL_CPU_DIV_MIN;
+    } else if (min_div > 4U) {
+        min_div = 4U;
+    }
+    if (min_div > g_brownout_div_floor) {
+        g_brownout_div_floor = min_div;
+    }
+    uint32_t floor = clkctrl_min_div_locked();
+    setCPUDivider_isr_fast(floor);
+}
+
+void clkctrl_brownout_throttle_isr(void)
+{
+    uint32_t cur = g_brownout_div_floor;
+    uint32_t next = (cur < 2U) ? 2U : ((cur == 2U) ? 3U : 4U);
+    g_brownout_div_floor = next;
+    uint32_t floor = clkctrl_min_div_locked();
+    setCPUDivider_isr_fast(floor);
+}
+
+void clkctrl_clear_brownout_floor(void)
+{
+    uint32_t irq_state = clkctrl_irq_save();
+    g_brownout_div_floor = CLKCTRL_CPU_DIV_MIN;
+    clkctrl_reapply_div_locked();
+    clkctrl_irq_restore(irq_state);
+}
+
+uint32_t clkctrl_get_effective_floor(void)
+{
+    return clkctrl_min_div_locked();
 }
 
 void setCPUFracDivider(uint32_t div)
@@ -293,17 +417,29 @@ static void enableUSBClock(bool enable)
 
 void portCLKCtrlInit(void)
 {
+    PowerPerfLevel_t prof = portPowerGetProfile();
+    uint32_t target_frac = (prof == PWR_PERF_HIGH) ? 20U : 30U;
+
+    g_boot_div_floor = 2U;
+    g_power_div_floor = (prof == PWR_PERF_LOW) ? 2U : 1U;
+    g_brownout_div_floor = 1U;
+    g_target_cpu_div = CPU_DIVIDE_NORMAL;
+
     PLLEnable(true);
 
     BF_CLR(CLKCTRL_FRAC, CLKGATECPU);
 
-    setCPUDivider(5);
-    setHCLKDivider(4);
+    setCPUDivider(5U);
+    setHCLKDivider(4U);
 
     setCPU_HFreqDomain(true);
 
-    setHCLKDivider(2);
-    setCPUFracDivider(20); /* 480 * 18 / 20 = 432 MHz CPU, 216 MHz HCLK */
+    setHCLKDivider(2U);
+    setCPUFracDivider(target_frac); /* HIGH: 432 MHz base, MID/LOW: 288 MHz base */
+
+    /* Keep DIV_CPU >= 2 during boot (216 MHz on HIGH, 144 MHz on MID/LOW) until
+     * LCD charge pump + FTL + System init complete and portPowerCompleteBoot() runs. */
+    setCPUDivider(CPU_DIVIDE_NORMAL);
 
     enableUSBClock(true);
 }

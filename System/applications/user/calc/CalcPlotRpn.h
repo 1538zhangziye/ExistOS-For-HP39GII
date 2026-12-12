@@ -62,11 +62,15 @@ enum RpnOp : uint8_t {
 struct RpnCompiler {
     const char *p;
     uint8_t *out_op;
-    double *out_val;
+    uint8_t *out_arg;
+    double *out_consts;
     int max_ops;
+    int max_consts;
     int len;
+    int const_cnt;
     bool err;
     bool allow_y;
+    bool saw_x;
     int depth, stackSize;
 
     void skipWs() {
@@ -75,22 +79,44 @@ struct RpnCompiler {
         }
     }
 
-    bool emit(uint8_t op, double val = 0.0) {
+    bool emit(uint8_t op, uint8_t arg = 0) {
         if (err || len >= max_ops) {
             err = true;
             return false;
         }
+        if (op == OP_VAR_X) saw_x = true;
         if (op >= OP_CONST && op <= OP_VAR_Y) ++stackSize;
         else if (op >= OP_ADD && op <= OP_POW) --stackSize;
         if (stackSize < 1 || stackSize > 48) { err = true; return false; }
         out_op[len] = op;
-        out_val[len] = val;
+        out_arg[len] = arg;
         len++;
         return true;
     }
 
+    bool emitConst(double val) {
+        if (err || out_consts == NULL) {
+            err = true;
+            return false;
+        }
+        for (int i = 0; i < const_cnt; i++) {
+            if (memcmp(&out_consts[i], &val, sizeof(double)) == 0) {
+                return emit(OP_CONST, (uint8_t)i);
+            }
+        }
+        if (const_cnt >= max_consts || const_cnt >= 256) {
+            err = true;
+            return false;
+        }
+        int idx = const_cnt++;
+        out_consts[idx] = val;
+        return emit(OP_CONST, (uint8_t)idx);
+    }
+
     bool parseAll() {
         depth = stackSize = 0;
+        const_cnt = 0;
+        saw_x = false;
         skipWs();
         if (*p == '\0') {
             err = true;
@@ -153,7 +179,7 @@ struct RpnCompiler {
     }
 
     void parseUnary() {
-        if (err || depth >= 48) { err = true; return; }
+        if (err || depth >= 32) { err = true; return; }
         ++depth;
         skipWs();
         if (*p == '+') {
@@ -196,8 +222,11 @@ struct RpnCompiler {
         if (err) return;
 
         if (*p == '(') {
+            if (depth >= 32) { err = true; return; }
+            ++depth;
             p++;
             parseExpr();
+            --depth;
             skipWs();
             if (*p != ')') {
                 err = true;
@@ -210,12 +239,13 @@ struct RpnCompiler {
         if ((*p >= '0' && *p <= '9') || *p == '.') {
             char *endp = NULL;
             double v = strtod(p, &endp);
-            if (endp == p || !std::isfinite(v)) {
+            // Do not reinterpret a broken decimal such as 1.2.3 as 1.2 * .3.
+            if (endp == p || *endp == '.' || !std::isfinite(v)) {
                 err = true;
                 return;
             }
             p = endp;
-            emit(OP_CONST, v);
+            emitConst(v);
             return;
         }
 
@@ -252,8 +282,11 @@ struct RpnCompiler {
                     return;
                 }
 
+                if (depth >= 32) { err = true; return; }
+                ++depth;
                 p++; /* consume '(' */
                 parseExpr();
+                --depth;
                 skipWs();
                 if (*p != ')') {
                     err = true;
@@ -273,11 +306,11 @@ struct RpnCompiler {
                 return;
             }
             if (matchIdent(start, idlen, "pi")) {
-                emit(OP_CONST, M_PI);
+                emitConst(M_PI);
                 return;
             }
             if (matchIdent(start, idlen, "e")) {
-                emit(OP_CONST, M_E);
+                emitConst(M_E);
                 return;
             }
 
@@ -397,7 +430,7 @@ static inline bool preparePlotEquation(const char *raw, char *work_out, size_t w
 }
 
 static CALC_PLOT_ARM_O2 bool
-evalRpnProgram(const uint8_t *ops, const double *vals, int len,
+evalRpnProgram(const uint8_t *ops, const uint8_t *args, const double *consts, int len,
                double x, double y, bool deg_mode, double *out_val) {
     double stk[48];
     int sp = 0;
@@ -409,7 +442,7 @@ evalRpnProgram(const uint8_t *ops, const double *vals, int len,
         switch (op) {
         case OP_CONST:
             if (sp >= 48) return false;
-            stk[sp++] = vals[i];
+            stk[sp++] = consts[args[i]];
             break;
         case OP_VAR_X:
             if (sp >= 48) return false;
@@ -445,6 +478,7 @@ evalRpnProgram(const uint8_t *ops, const double *vals, int len,
             double base = stk[sp - 2];
             double expo = stk[sp - 1];
             double r;
+            if (base == 0.0 && expo <= 0.0) return false;
             if (expo == 2.0) {
                 r = base * base;
             } else if (expo == 3.0) {
@@ -457,22 +491,17 @@ evalRpnProgram(const uint8_t *ops, const double *vals, int len,
             } else if (expo >= -8.0 && expo <= 8.0 && floor(expo) == expo) {
                 int ie = (int)expo;
                 int ae = (ie < 0) ? -ie : ie;
-                double acc = 1.0, b = base;
+                // Invert first: (1e155)^-2 is representable even though its square overflows.
+                double acc = 1.0, b = ie < 0 ? 1.0 / base : base;
                 while (ae > 0) {
                     if (ae & 1) acc *= b;
                     b *= b;
                     ae >>= 1;
                 }
-                if (ie < 0) {
-                    if (acc == 0.0) return false;
-                    r = 1.0 / acc;
-                } else {
-                    r = acc;
-                }
+                r = acc;
             } else {
                 r = pow(base, expo);
             }
-            if (!std::isfinite(r)) return false;
             stk[sp - 2] = r;
             sp--;
             break;
@@ -564,17 +593,36 @@ evalRpnProgram(const uint8_t *ops, const double *vals, int len,
         default:
             return false;
         }
+        // A later operation (e.g. sign or an inverse) can hide an overflow.
+        if (!std::isfinite(stk[sp - 1])) return false;
     }
 
-    if (sp != 1 || !std::isfinite(stk[0])) {
+    if (sp != 1) {
         return false;
     }
     *out_val = stk[0];
     return true;
 }
 
+static inline bool evalSimpleNumericExpr(const char *expr, bool deg_mode, double *out_val) {
+    if (expr == NULL || out_val == NULL) return false;
+    uint8_t ops[48];
+    uint8_t args[48];
+    double consts[16];
+    RpnCompiler comp{};
+    comp.p = expr;
+    comp.out_op = ops;
+    comp.out_arg = args;
+    comp.out_consts = consts;
+    comp.max_ops = 48;
+    comp.max_consts = 16;
+    comp.allow_y = false;
+    if (!comp.parseAll() || comp.saw_x) return false;
+    return evalRpnProgram(ops, args, consts, comp.len, 0.0, 0.0, deg_mode, out_val);
+}
+
 static CALC_PLOT_OPT_O2 void
-refineRpnPlotEdges(const uint8_t *ops, const double *vals, int len,
+refineRpnPlotEdges(const uint8_t *ops, const uint8_t *args, const double *consts, int len,
                    double x_min, double dx, int samples, bool deg_mode,
                    CalcPlotData *out) {
     out->edge_count = 0;
@@ -587,7 +635,7 @@ refineRpnPlotEdges(const uint8_t *ops, const double *vals, int len,
         double x_good = x_min + dx * (double)(ok_a ? i : (i + 1));
         double x_bad  = x_min + dx * (double)(ok_a ? (i + 1) : i);
         double y_start = (double)(ok_a ? out->samples.y[i] : out->samples.y[i + 1]);
-        (void)evalRpnProgram(ops, vals, len, x_good, 0.0, deg_mode, &y_start);
+        (void)evalRpnProgram(ops, args, consts, len, x_good, 0.0, deg_mode, &y_start);
 
         double x_start = x_good;
         double y_good  = y_start;
@@ -596,7 +644,7 @@ refineRpnPlotEdges(const uint8_t *ops, const double *vals, int len,
         for (int k = 0; k < 14; k++) {
             double xm = 0.5 * (x_good + x_bad);
             double ym = 0.0;
-            if (evalRpnProgram(ops, vals, len, xm, 0.0, deg_mode, &ym) && fabs(ym) < 1e30) {
+            if (evalRpnProgram(ops, args, consts, len, xm, 0.0, deg_mode, &ym) && fabs(ym) < 1e30) {
                 step_dy = ym - y_good;
                 x_good = xm;
                 y_good = ym;
@@ -610,7 +658,7 @@ refineRpnPlotEdges(const uint8_t *ops, const double *vals, int len,
                 double xm = 0.5 * (x_good + x_bad);
                 if (xm == x_good || xm == x_bad) break;
                 double ym = 0.0;
-                if (evalRpnProgram(ops, vals, len, xm, 0.0, deg_mode, &ym) && fabs(ym) < 1e4) {
+                if (evalRpnProgram(ops, args, consts, len, xm, 0.0, deg_mode, &ym) && fabs(ym) < 1e4) {
                     step_dy = ym - y_good;
                     x_good = xm;
                     y_good = ym;
@@ -923,7 +971,7 @@ struct CalcAxisGrid {
     }
 
     template<class AbortFn>
-    bool prepare(const uint8_t *ops, const double *vals, int n, bool deg,
+    bool prepare(const uint8_t *ops, const uint8_t *args, const double *consts, int n, bool deg,
                  double xmin, double xmax, double ymin, double ymax, const AbortFn &abort) {
         int xStart = 0, xLen = n, yStart = 0, yLen = n;
         tail = 0;
@@ -936,7 +984,7 @@ struct CalcAxisGrid {
             // Also accept (u(x) OP v(y)) OP constant, e.g. x^2+y^2=1.
             if (n >= 5 && simpleBinary(ops[n-1]) && ops[n-2] == OP_CONST) {
                 tail = ops[n-1];
-                constant = vals[n-2];
+                constant = consts[args[n-2]];
                 n -= 2;
             }
             combine = ops[n-1];
@@ -967,7 +1015,7 @@ struct CalcAxisGrid {
                 const double p = (i/2)*cell;
                 const double px = (i & 1) ? 0.5*(p + (i/2+1)*cell) : p;
                 const double t = axis ? ymax - px*scale : xmin + px*scale;
-                if (!evalRpnProgram(ops+offset, vals+offset, len, t, t, deg, table+i))
+                if (!evalRpnProgram(ops+offset, args+offset, consts, len, t, t, deg, table+i))
                     table[i] = NAN;
             }
         }
@@ -992,8 +1040,6 @@ static CALC_PLOT_ARM_O2 bool rasterizeImplicitField(const EvalFn &evalFn, const 
     }
 
     out->valid = false;
-    out->implicit_bits[0] = 0; // activate the bitmap member of the union
-    memset(out->implicit_bits, 0, sizeof(out->implicit_bits));
     out->edge_count = 0;
     out->count = 0;
     out->x_min = x_min;
@@ -1004,6 +1050,13 @@ static CALC_PLOT_ARM_O2 bool rasterizeImplicitField(const EvalFn &evalFn, const 
     out->aborted = false;
     out->err_msg[0] = '\0';
 
+    if (abortedFn()) { out->aborted = true; return false; }
+    if (!out->ensureImplicitBits()) {
+        strcpy(out->err_msg, "Out of memory");
+        return false;
+    }
+    memset(out->implicit_bits, 0, CALC_PLOT_IMPL_BYTES);
+
     const double dx_px = (x_max - x_min) / (double)(CALC_PLOT_IMPL_W - 1);
     const double dy_px = (y_max - y_min) / (double)(CALC_PLOT_IMPL_H - 1);
     const double cell_w_px = (double)(CALC_PLOT_IMPL_W - 1) / (double)coarse_nx;
@@ -1011,10 +1064,13 @@ static CALC_PLOT_ARM_O2 bool rasterizeImplicitField(const EvalFn &evalFn, const 
 
     double row_v[MAX_COARS_X + 1] = {};
     uint8_t row_ok[MAX_COARS_X + 1];
+    double row_mid_v[MAX_COARS_X] = {};
+    uint8_t row_mid_state[MAX_COARS_X] = {}; /* 0=empty, 1=NaN, 2=ok */
 
     auto samplePoint = [&](int ix, int iy, double px, double py, ImplSubCorner *c) CALC_PLOT_OPT_O2 {
         c->px = px;
         c->py = py;
+        c->v = NAN; // A failed evaluator may leave its output untouched.
         c->ok = grid ? grid->sample(ix, iy, &c->v) : evalFn(x_min + px * dx_px, y_max - py * dy_px, &c->v);
     };
 
@@ -1036,6 +1092,8 @@ static CALC_PLOT_ARM_O2 bool rasterizeImplicitField(const EvalFn &evalFn, const 
         if (abortedFn()) { out->aborted = true; return false; }
         double bl_v = 0.0;
         bool bl_ok = grid ? grid->sample(0, 2*gy+2, &bl_v) : evalFn(x_min, y_max - py1 * dy_px, &bl_v);
+        double right_mid_v = 0.0;
+        uint8_t right_mid_state = 0U;
 
         for (int gx = 0; gx < coarse_nx; gx++) {
             if (abortedFn()) { out->aborted = true; return false; }
@@ -1059,7 +1117,11 @@ static CALC_PLOT_ARM_O2 bool rasterizeImplicitField(const EvalFn &evalFn, const 
             bl_ok = br_ok;
 
             int fin = (ok00 ? 1 : 0) + (ok10 ? 1 : 0) + (ok11 ? 1 : 0) + (ok01 ? 1 : 0);
-            if (fin == 0) continue;
+            if (fin == 0) {
+                row_mid_state[gx] = 0U;
+                right_mid_state = 0U;
+                continue;
+            }
 
             bool active = (fin < 4);
             if (!active) {
@@ -1074,17 +1136,41 @@ static CALC_PLOT_ARM_O2 bool rasterizeImplicitField(const EvalFn &evalFn, const 
                     if (min_abs < 0.75 * (cmax - cmin)) active = true;
                 }
             }
-            if (!active) continue;
+            if (!active) {
+                row_mid_state[gx] = 0U;
+                right_mid_state = 0U;
+                continue;
+            }
 
             double px0 = (double)gx * cell_w_px;
             double pxm = 0.5 * (px0 + px1);
 
             ImplSubCorner cc, ct, cb, cl, cr;
             samplePoint(2*gx+1, 2*gy+1, pxm, pym, &cc);
-            samplePoint(2*gx+1, 2*gy, pxm, py0, &ct);
+            if (!grid && row_mid_state[gx] != 0U) {
+                ct.px = pxm; ct.py = py0;
+                ct.ok = (row_mid_state[gx] == 2U);
+                ct.v = row_mid_v[gx];
+            } else {
+                samplePoint(2*gx+1, 2*gy, pxm, py0, &ct);
+            }
             samplePoint(2*gx+1, 2*gy+2, pxm, py1, &cb);
-            samplePoint(2*gx, 2*gy+1, px0, pym, &cl);
+            if (!grid) {
+                row_mid_v[gx] = cb.v;
+                row_mid_state[gx] = cb.ok ? 2U : 1U;
+            }
+            if (!grid && right_mid_state != 0U) {
+                cl.px = px0; cl.py = pym;
+                cl.ok = (right_mid_state == 2U);
+                cl.v = right_mid_v;
+            } else {
+                samplePoint(2*gx, 2*gy+1, px0, pym, &cl);
+            }
             samplePoint(2*gx+2, 2*gy+1, px1, pym, &cr);
+            if (!grid) {
+                right_mid_v = cr.v;
+                right_mid_state = cr.ok ? 2U : 1U;
+            }
 
             ImplSubCorner c00 = { px0, py0, v00, ok00 };
             ImplSubCorner c10 = { px1, py0, v10, ok10 };
@@ -1105,6 +1191,7 @@ static CALC_PLOT_ARM_O2 bool rasterizeImplicitField(const EvalFn &evalFn, const 
         row_ok[coarse_nx] = bl_ok ? 1U : 0U;
     }
 
+    if (abortedFn()) { out->aborted = true; return false; }
     if (any_plotted) {
         double span = vis_ymax - vis_ymin;
         if (span < 1e-4) {
@@ -1131,12 +1218,13 @@ static CALC_PLOT_ARM_O2 bool rasterizeImplicitField(const EvalFn &evalFn, const 
 
 struct CalcRpnImplEvalFn {
     const uint8_t *ops;
-    const double *vals;
+    const uint8_t *args;
+    const double *consts;
     int len;
     bool deg_mode;
 
     inline CALC_PLOT_OPT_O2 bool operator()(double x, double y, double *f_out) const {
-        return evalRpnProgram(ops, vals, len, x, y, deg_mode, f_out);
+        return evalRpnProgram(ops, args, consts, len, x, y, deg_mode, f_out);
     }
 };
 
@@ -1151,7 +1239,7 @@ static CALC_PLOT_ARM_O2 bool rasterizeRpnField(const CalcRpnImplEvalFn &eval, co
                                                double xmin, double xmax, double ymin, double ymax,
                                                CalcPlotData *out) {
     CalcAxisGrid grid;
-    const bool separable = grid.prepare(eval.ops, eval.vals, eval.len, eval.deg_mode,
+    const bool separable = grid.prepare(eval.ops, eval.args, eval.consts, eval.len, eval.deg_mode,
                                         xmin, xmax, ymin, ymax, abort);
     return rasterizeImplicitField(eval, abort, xmin, xmax, ymin, ymax,
                                   CalcAxisGrid::NX, CalcAxisGrid::NY, out, separable ? &grid : NULL);

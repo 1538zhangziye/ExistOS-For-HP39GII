@@ -1,5 +1,6 @@
 #pragma once
 
+#include "CalcGrid.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -13,7 +14,7 @@
 #define CALC_PLOT_IMPL_H       98
 #define CALC_PLOT_IMPL_BYTES   ((CALC_PLOT_IMPL_W / 8) * CALC_PLOT_IMPL_H) /* 3136 B (1 bit/px) */
 #define CALC_VAR_MAX           24
-#define CALC_PLOT_SLOTS        2
+#define CALC_PLOT_SLOTS        4
 
 struct CalcPlotEdge {
     double x0;
@@ -39,10 +40,12 @@ struct CalcEvalResult {
     bool is_approx;
 };
 
+#include <stdlib.h>
+#include <string.h>
+
 struct CalcPlotSamples {
     float y[CALC_PLOT_MAX_SAMPLES];
     CalcPlotEdge edges[CALC_PLOT_MAX_EDGES];
-    float sorted[CALC_PLOT_MAX_SAMPLES]; // Auto-Y scratch, fits inside the bitmap footprint
 };
 
 struct CalcPlotData {
@@ -60,20 +63,88 @@ struct CalcPlotData {
     int edge_count;
     float y_min_auto;
     float y_max_auto;
-    // Only one representation is live. is_implicit selects the bitmap.
-    union {
-        CalcPlotSamples samples;
-        uint8_t implicit_bits[CALC_PLOT_IMPL_BYTES];
-    };
+    // Offset 120 on 32-bit ARM: allocated on demand (3136 B) only when is_implicit.
+    uint8_t *implicit_bits;
+    CalcPlotSamples samples;
+
+    CalcPlotData() : implicit_bits(NULL) {
+        resetMetadata();
+        memset(&samples, 0, sizeof(samples));
+    }
+
+    ~CalcPlotData() {
+        releaseImplicitBits();
+    }
+
+    CalcPlotData(const CalcPlotData &) = delete;
+    CalcPlotData &operator=(const CalcPlotData &) = delete;
+
+    void resetMetadata() {
+        slot = 0;
+        valid = false;
+        used_fast_rpn = false;
+        is_implicit = false;
+        aborted = false;
+        err_msg[0] = '\0';
+        x_min = 0.0;
+        x_max = 0.0;
+        y_min = 0.0;
+        y_max = 0.0;
+        count = 0;
+        edge_count = 0;
+        y_min_auto = 0.0f;
+        y_max_auto = 0.0f;
+    }
+
+    bool ensureImplicitBits() {
+        if (implicit_bits != NULL) return true;
+        implicit_bits = (uint8_t *)malloc(CALC_PLOT_IMPL_BYTES);
+        return implicit_bits != NULL;
+    }
+
+    void releaseImplicitBits() {
+        if (implicit_bits != NULL) {
+            free(implicit_bits);
+            implicit_bits = NULL;
+        }
+    }
+
+    // Accept a completed worker result before submitting the next plot.
+    // An implicit bitmap has one owner, even when the heap is nearly full.
+    void adoptResult(CalcPlotData &src) {
+        if (this == &src) return;
+        slot = src.slot;
+        valid = src.valid;
+        used_fast_rpn = src.used_fast_rpn;
+        is_implicit = src.is_implicit;
+        aborted = src.aborted;
+        memcpy(err_msg, src.err_msg, sizeof(err_msg));
+        x_min = src.x_min;
+        x_max = src.x_max;
+        y_min = src.y_min;
+        y_max = src.y_max;
+        count = src.count;
+        edge_count = src.edge_count;
+        y_min_auto = src.y_min_auto;
+        y_max_auto = src.y_max_auto;
+        releaseImplicitBits();
+        if (is_implicit) {
+            implicit_bits = src.implicit_bits;
+            src.implicit_bits = NULL;
+            src.valid = false;
+        } else {
+            samples = src.samples;
+        }
+    }
 };
 
 static inline bool calcPlotImplTestBit(const uint8_t *bits, int px, int py) {
-    return (unsigned)px < CALC_PLOT_IMPL_W && (unsigned)py < CALC_PLOT_IMPL_H &&
+    return bits != NULL && (unsigned)px < CALC_PLOT_IMPL_W && (unsigned)py < CALC_PLOT_IMPL_H &&
            (bits[py * (CALC_PLOT_IMPL_W / 8) + (px >> 3)] & (1U << (px & 7))) != 0U;
 }
 
 static inline void calcPlotImplSetBit(uint8_t *bits, int px, int py) {
-    if ((unsigned)px < CALC_PLOT_IMPL_W && (unsigned)py < CALC_PLOT_IMPL_H) {
+    if (bits != NULL && (unsigned)px < CALC_PLOT_IMPL_W && (unsigned)py < CALC_PLOT_IMPL_H) {
         bits[py * (CALC_PLOT_IMPL_W / 8) + (px >> 3)] |= (uint8_t)(1U << (px & 7));
     }
 }
@@ -99,7 +170,8 @@ struct CalcVarList {
 
 /* Normalizes Giac UTF-8 math output (π, θ, ∞, ∠, 𝐢, ±, −, √, ≤, ≥, ≠, ×, ·, →, ², ³)
  * into clean canonical ASCII safe for GBK UI rendering, CopyR, CalcPretty, and disk. */
-void calcNormalizeMathUtf8(const char *src, char *dst, size_t cap);
+void calcNormalizeMathUtf8(const char *src, char *dst, size_t cap, bool *truncated_out = NULL);
+bool calcEvalSimpleNumeric(const char *expr, bool deg_mode, double *out_val);
 
 namespace giac { class gen; }
 
@@ -137,12 +209,17 @@ public:
                           double y_min, double y_max,
                           int samples, int slot = 0, bool reuse_implicit = false);
     // Borrowed by the UI until it submits the next plot request.
-    const CalcPlotData *takePlotResult();
+    CalcPlotData *takePlotResult();
     bool beginPlotRoot(bool intersection, bool deg_mode, double x_min, double x_max, double near_x);
+    bool beginPlotRootForSlots(bool intersection, int slot1, int slot2, bool deg_mode,
+                               double x_min, double x_max, double near_x);
     bool takePlotRoot(CalcRootResult *out);
 
     /* Fast synchronous re-sample / trace using compiled RPN (returns false if
      * the current plot expression required Giac fallback). */
+    bool plotUsesCas(int slot) const {
+        return slot >= 0 && slot < CALC_PLOT_SLOTS && m_plot_uses_cas[slot];
+    }
     bool hasFastPlot(int slot = 0) const {
         return (slot >= 0 && slot < CALC_PLOT_SLOTS) ? m_rpn_valid[slot] : false;
     }
@@ -151,18 +228,22 @@ public:
     }
     void clearPlotSlot(int slot) {
         if (slot >= 0 && slot < CALC_PLOT_SLOTS) {
+            m_plot_uses_cas[slot] = false;
             m_rpn_valid[slot] = false;
             m_rpn_is_implicit[slot] = false;
             m_rpn_len[slot] = 0;
+            m_rpn_const_cnt[slot] = 0;
         }
     }
     bool evalPlotFast(double x_min, double x_max, int samples, bool deg_mode,
-                      CalcPlotData *out, int slot = 0) const;
+                      CalcPlotData *out, int slot = 0, float *sort_scratch = NULL) const;
     bool evalPlotPointFast(double x, bool deg_mode, double *y_out, int slot = 0) const;
     bool evalImplicitPointFast(double x, double y, bool deg_mode,
                                double *f_out, int slot = 0) const;
 
     /* Async VARS inspection & purge */
+    bool beginGrid(const CalcGrid &grid, bool deg_mode);
+    bool takeGrid(CalcGrid *out);
     bool beginListVars();
     bool takeVarsList(CalcVarList *out);
     bool beginPurgeVar(const char *name);
@@ -176,7 +257,8 @@ public:
     void abortCurrent();
 
 private:
-    static void computeAutoYRange(CalcPlotData &data);
+    bool canSubmit() const;
+    static void computeAutoYRange(CalcPlotData &data, float *sort_scratch);
     bool evalImplicitPlotFast(double x_min, double x_max, double y_min, double y_max,
                               bool deg_mode, CalcPlotData *out, int slot = 0) const;
     enum WorkerCmd {
@@ -187,20 +269,23 @@ private:
         CMD_PLOT_ROOT,
         CMD_RESET,
         CMD_LIST_VARS,
+        CMD_GRID,
         CMD_PURGE_VAR
     };
 
     static const int RPN_MAX_OPS = 128;
+    static const int RPN_MAX_CONSTS = 24;
 
     static void workerEntry(void *arg);
     void workerLoop();
     void runEvalJob();
     void runPlotJob(giac::gen &expression);
     void runPlotRootJob(const giac::gen *expressions);
+    void runGridJob();
     void runListVarsJob();
     void runPurgeVarJob();
     void loadVarsFromDisk();
-    void saveVarsToDisk();
+    bool saveVarsToDisk();
     bool compileRpn(int slot, const char *expr, bool allow_y = false);
     bool evalRpnAt(int slot, double x, bool deg_mode, double *y_out) const;
 
@@ -219,6 +304,7 @@ private:
     volatile bool m_plot_ready;
     volatile bool m_root_ready;
     volatile bool m_reset_ready;
+    volatile bool m_grid_ready;
     volatile bool m_vars_ready;
     volatile bool m_purge_ready;
     volatile int m_cmd;
@@ -229,6 +315,7 @@ private:
     bool m_req_approx;
     bool m_req_deg;
     int m_req_slot;
+    int m_req_slot2;
     double m_req_xmin;
     double m_req_xmax;
     double m_req_ymin;
@@ -240,12 +327,15 @@ private:
     CalcEvalResult m_eval_res;
     CalcPlotData m_plot_res;
     CalcRootResult m_root_res;
-    CalcVarList m_vars_res;
+    union { CalcVarList m_vars_res; CalcGrid m_grid; };
 
-    /* Fast RPN programs for instant 2D pan/zoom/trace (2 slots: f1, f2) */
+    /* Fast RPN programs for instant 2D pan/zoom/trace (4 slots: f1..f4) */
+    bool m_plot_uses_cas[CALC_PLOT_SLOTS] = {};
     volatile bool m_rpn_valid[CALC_PLOT_SLOTS];
     volatile bool m_rpn_is_implicit[CALC_PLOT_SLOTS];
-    int m_rpn_len[CALC_PLOT_SLOTS];
+    volatile int m_rpn_len[CALC_PLOT_SLOTS];
+    uint8_t m_rpn_const_cnt[CALC_PLOT_SLOTS];
     uint8_t m_rpn_op[CALC_PLOT_SLOTS][RPN_MAX_OPS];
-    double m_rpn_val[CALC_PLOT_SLOTS][RPN_MAX_OPS];
+    uint8_t m_rpn_arg[CALC_PLOT_SLOTS][RPN_MAX_OPS];
+    double m_rpn_consts[CALC_PLOT_SLOTS][RPN_MAX_CONSTS];
 };

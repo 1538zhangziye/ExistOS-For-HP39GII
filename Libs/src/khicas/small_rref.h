@@ -23,7 +23,12 @@ struct small_rref {
   }
 
   bool set(int row,int col,int coeff,int root){
+    if (row<0 || row>=max_rows || col<0 || col>=max_cols) return false;
     if (coeff==INT32_MIN || root<1 || root>32767) return false;
+    if (coeff==0){
+      data[row][col]=element{};
+      return true;
+    }
     int index=0;
     for (int p=2; root>1; ++p){
       if (p*p>root) p=root;
@@ -49,6 +54,34 @@ struct small_rref {
     element &e=data[row][col];
     e=element{};
     e.v[index]=coeff;
+    return true;
+  }
+
+  struct cell { int num,den,root; };
+
+  // Clear denominators with a positive row multiplier. Keep divisions
+  // 32-bit on ARM926 and widen only the products that might overflow.
+  bool set_row(int row,int cols,const cell *cells){
+    if (row<0 || row>=max_rows || cols<=0 || cols>max_cols) return false;
+    int lcm=1;
+    for (int j=0;j<cols;++j){
+      const int den=cells[j].den;
+      if (den<=0) return false;
+      if (den==1 || den==lcm) continue;
+      if (lcm==1){ lcm=den; continue; }
+      int a=lcm,b=den;
+      while (b){ int t=a%b; a=b; b=t; }
+      const int64_t next=int64_t(lcm/a)*den;
+      if (next>INT32_MAX) return false;
+      lcm=int(next);
+    }
+    for (int j=0;j<cols;++j){
+      const cell &c=cells[j];
+      const int factor=c.den==1 ? lcm : lcm/c.den;
+      const int64_t scaled=int64_t(c.num)*factor;
+      if (scaled>INT32_MAX || scaled< -INT32_MAX ||
+          !set(row,j,int(scaled),c.root)) return false;
+    }
     return true;
   }
 
@@ -91,6 +124,7 @@ struct small_rref {
 
   template<class Stop>
   bool solve(int rows,int cols,const Stop &stop){
+    if (rows<0 || rows>max_rows || cols<0 || cols>max_cols) return false;
     int pivots[max_rows];
     int rank=0;
     for (int c=0;c<cols && rank<rows;++c){

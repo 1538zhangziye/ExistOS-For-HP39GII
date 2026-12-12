@@ -290,6 +290,14 @@ public:
         mark_dirty(0, 0, disp_w - 1, disp_h - 1);
     }
 
+    // Read back one 4bpp pixel in the same 0..255 scale as draw_point.
+    uint8_t pixelAt(int x, int y) const {
+        if (!disp_buf || (unsigned)x >= (unsigned)disp_w || (unsigned)y >= (unsigned)disp_h)
+            return UI_COL_WHITE;
+        const uint8_t pair = disp_buf[y * disp_stride + (x >> 1)];
+        return (uint8_t)(((x & 1) ? (pair & 15U) : (pair >> 4)) * 17U);
+    }
+
     void draw_point(uint32_t x, uint32_t y, uint8_t c) {
         if (disp_buf == NULL) return;
         buf_set((int)x, (int)y, c);
@@ -923,6 +931,7 @@ struct SimpShell {
         if (uidisp != NULL) uidisp->beginFrame();
         hideCursor();
         uint32_t min_y = cy;
+        const uint32_t start_y = cy;
         bool scrolled = false;
         while (*s != '\0') {
             char ch = *s++;
@@ -959,7 +968,7 @@ struct SimpShell {
             needs_full_refresh = false;
             refresh();
         } else {
-            refresh(0, min_y, SH_CONSW, cy + 1U);
+            refresh(0, min_y, SH_CONSW, (cy > start_y ? cy : start_y) + 1U);
         }
         if (uidisp != NULL) uidisp->endFrame();
     }
@@ -980,6 +989,16 @@ struct SimpShell {
         cmd_len = 0;
         cmd_buf[0] = '\0';
         puts("> ");
+    }
+
+    void clearInput() {
+        if (!cmd_len) return;
+        // Let puts handle wrapping and refresh the affected lines just once.
+        memset(cmd_buf, '\b', cmd_len);
+        cmd_buf[cmd_len] = '\0';
+        puts(cmd_buf);
+        cmd_len = 0;
+        cmd_buf[0] = '\0';
     }
 
     void handleInput(const char *s) {
@@ -1005,10 +1024,14 @@ struct SimpShell {
                 }
             } else if ((unsigned char)ch >= 0x20U && (unsigned char)ch <= 0x7EU) {
                 if (cmd_len + 1U < sizeof(cmd_buf)) {
+                    size_t start = cmd_len;
                     cmd_buf[cmd_len++] = ch;
+                    while (cmd_len + 1U < sizeof(cmd_buf) &&
+                           (unsigned char)*s >= 0x20U && (unsigned char)*s <= 0x7EU) {
+                        cmd_buf[cmd_len++] = *s++;
+                    }
                     cmd_buf[cmd_len] = '\0';
-                    char tmp[2] = { ch, '\0' };
-                    puts(tmp);
+                    puts(cmd_buf + start);
                 }
             }
         }

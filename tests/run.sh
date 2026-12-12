@@ -13,3 +13,4 @@ done
 tests/vm/run.sh
 tests/pretty/run.sh
 tests/storage/run.sh
+tests/ui/run.sh

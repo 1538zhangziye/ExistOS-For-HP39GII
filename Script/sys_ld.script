@@ -1,7 +1,7 @@
 /* Reserve 0x02000000..0x02006FFF (28 KB) for Giac fixed small-object slabs:
  *   0x02000000..0x02000FFF (4 KB)  : giac::tab16 (ALLOC16=256 * 16B)
  *   0x02001000..0x02003FFF (12 KB) : giac::tab24 (ALLOC24=512 * 24B)
- *   0x02004000..0x02006FFF (12 KB) : giac::tab48 (ALLOC48=256 * 48B)
+ *   0x02004000..0x02006FFF (12 KB) : giac::tab32 (ALLOC32=384 * 32B)
  * (Legacy 4 KB screen_1bpp reclaimed after removing legacy KhiCAS UI.)
  */
 MEMORY
@@ -74,6 +74,17 @@ SECTIONS
 		*(.glue_7 .glue_7t)
 		*(.vfp11_veneer .v4_bx)
 
+		/* High-frequency small Giac wrappers measured by tests/arm/vrom.py.
+		 * Keep comparisons, constructors and context lookups close together. */
+		*(.text._ZSt4_absi .text._ZN4giac6absintEi .text._ZN4giaceqERKNS_3genES2_)
+		*(.text._ZN4giac8is_equalE* .text._ZN4giac13is_inequalityE* .text._ZN4giac18opaque_double_copyE*)
+		*(.text._ZN4giac3genC?ERKNS_15dbgprint_vector* .text._ZN4giac3genC?ERKNS_8symbolicE)
+		*(.text._ZN4giac3genC?EPNS_12ref_symbolicE .text._ZN4giac3genC?EPKNS_18unary_function_ptrEi)
+		*(.text._ZN4giac11makevecteurERKNS_3genES2_ .text._ZN4giacmlERKNS_3genES2_ .text._ZN4giacdvERKNS_3genES2_)
+		*(.text._ZN4giac13python_compatEPKNS_7contextE .text._ZN4giac10unlocalize* .text._ZNSt11char_traitsIcE7compare*)
+		*(.text._ZNK4giac3gen4evalEi* .text._ZN4giac11stack_checkE* .text._ZN4giac6is_infERKNS_3genE)
+		*(.text._ZN4giac16first_error_lineE* .text._ZN4giac12index_statusE* .text._ZN4giac11history_outE*)
+		*(.text._ZN4giac14decimal_digitsE* .text._ZN4giac12angle_radianE* .text._ZN4giac13abs_calc_modeE*)
 		/* Hot Giac value operations cross translation units, including weak
 		 * copies in CalcEngine. Collect them before object-wide selectors.
 		 * Keep the much larger arithmetic/lexer bodies out of this group. */
@@ -119,7 +130,19 @@ SECTIONS
 	. = ALIGN(8);
 	.rodata :
 	{
-		. = ALIGN(4);
+		/* Start the common operator aliases on a 1 KiB VROM page, so
+		 * unrelated code size changes cannot split this working set. */
+		. = ALIGN(1024);
+		*(.rodata._ZN4giac*at_restartE .rodata._ZN4giac*at_purgeE .rodata._ZN4giac*at_equal2E)
+		*(.rodata._ZN4giac*ref_z38E .rodata._ZN4giac*at_unitE .rodata._ZN4giac*at_localE)
+		*(.rodata._ZN4giac*at_ifteE .rodata._ZN4giac*at_add_autosimplifyE .rodata._ZN4giac*at_sumE)
+		*(.rodata._ZN4giac*inequality_tab* .rodata._ZN4giac*plot_sommets* .rodata._ZN4giac*unsigned_infE)
+		*(.rodata._ZN4giac*at_xcas_modeE .rodata._ZN4giac*at_maple_modeE .rodata._ZN4giac*at_python_compatE)
+		*(.rodata._ZN4giac*at_sameE .rodata._ZN4giac*at_whenE .rodata._ZN4giac*at_returnE)
+		*(.rodata._ZN4giac*at_etE .rodata._ZN4giac*at_andE .rodata._ZN4giac*at_binary_minusE .rodata._ZN4giac*plus_infE)
+		*(.rodata._ZN4giac*at_piecewiseE .rodata._ZN4giac*at_rootofE .rodata._ZN4giac*at_intervalE)
+		*(.rodata._ZN4giac*at_curveE .rodata._ZN4giac*at_animationE .rodata._ZN4giac*at_regrouperE)
+		*(.rodata._ZN4giac*at_superieur_strictE .rodata._ZN4giac*ref_piE)
 		/* Frequently dereferenced operator pointers and their backing aliases. */
 		*(.rodata._ZN4giac*at_plusE .rodata._ZN4giac*at_prodE .rodata._ZN4giac*at_powE)
 		*(.rodata._ZN4giac*at_negE .rodata._ZN4giac*at_invE .rodata._ZN4giac*at_programE)

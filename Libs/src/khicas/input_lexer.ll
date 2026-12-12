@@ -712,20 +712,20 @@ AN	[0-9a-zA-Z_~ ?\200-\355\357-\376]
       string ss;
       ss.reserve(s.size()+sizeof(" \n ÿ")-1);
       for (int i=0;i<l;++i){
-	if (s[i]=='\\' && s[i+1]=='\n'){
+	if (s[i]=='\\' && i+1<l && s[i+1]=='\n'){
 	  ++i;
 	  continue;
 	}
-	if (i && (unsigned char)s[i]==0xc2 && (unsigned char)s[i+1]!=0xb0)
+	if (i && (unsigned char)s[i]==0xc2 && (i+1>=l || (unsigned char)s[i+1]!=0xb0))
 	  ss += ' ';
-	if ( (unsigned char)s[i]==0xef && i<l-3 ){
+	if ( (unsigned char)s[i]==0xef && i<=l-3 ){
           if ((unsigned char)s[i+1]==0x80 && (unsigned char)s[i+2]==0x80 ){  
 	    ss+='e';
 	    i+=2;
 	    continue;
 	  }
 	}
-	if ( (unsigned char)s[i]==0xe2 && i<l-3 ){
+	if ( (unsigned char)s[i]==0xe2 && i<=l-3 ){
 	  if ((unsigned char)s[i+1]==134 && (unsigned char)s[i+2]==146){
 	    // 0xe2 0x86 0x92
 	    ss += ' ';
@@ -764,15 +764,19 @@ AN	[0-9a-zA-Z_~ ?\200-\355\357-\376]
 	      i +=2;
 	      continue;
 	    }
-	    if ( i>1 && (s[i-1]=='e' || s[i-1]=='E')){
-	      ss +='-';
-	      i +=2;
-	      continue;
-	    }
-	    if (i>2  && (s[i-1]==' ' && (s[i-2]=='e' || s[i-2]=='E')) ){
-	      ss[ss.size()-1] = '-';
-	      i += 3;
-	      continue;
+	    // Only U+2212 is an exponent sign. Preserve the first digit
+	    // in both "1e−25" and "1e −25" (also allow "1e − 25").
+	    if ((unsigned char)s[i+2]==0x92){
+	      int e=i-1;
+	      if (e>=0 && s[e]==' ') --e;
+	      if (e>0 && (s[e]=='e' || s[e]=='E') &&
+	          ((s[e-1]>='0' && s[e-1]<='9') || s[e-1]=='.')){
+	        if (e==i-1) ss+='-';
+	        else ss[ss.size()-1]='-';
+	        i+=2;
+	        if (i+1<l && s[i+1]==' ') ++i;
+	        continue;
+	      }
 	    }
 	    ss += ' ';
 	    ss += s[i];
